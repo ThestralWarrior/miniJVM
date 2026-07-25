@@ -1,0 +1,26 @@
+.class Counter
+.field count int
+.method increment 0
+load 0
+load 0
+getfield count
+iconst 1
+iadd
+putfield count
+return
+.method getValue 0
+load 0
+getfield count
+ireturn
+.endclass
+.class Main
+.method main
+new Counter
+dup
+invokevirtual increment 0
+dup
+invokevirtual increment 0
+invokevirtual getValue 0
+print
+halt
+.endclass

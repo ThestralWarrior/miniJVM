@@ -1,0 +1,44 @@
+.class Arithmetic
+.method main
+iconst 10
+iconst 3
+iadd
+print
+pop
+iconst 10
+iconst 3
+isub
+print
+pop
+iconst 10
+iconst 3
+imul
+print
+pop
+iconst 10
+iconst 3
+idiv
+print
+pop
+iconst 10
+iconst 3
+irem
+print
+pop
+iconst 7
+ineg
+print
+pop
+iconst 5
+dup
+iadd
+print
+pop
+iconst 1
+iconst 2
+swap
+isub
+print
+pop
+halt
+.endclass

@@ -1,0 +1,10 @@
+.class Arrays
+.method main
+iconst 5
+newarray int
+dup
+arraylength
+print
+pop
+halt
+.endclass
