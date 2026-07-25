@@ -1,0 +1,53 @@
+.class Branching
+.method main
+iconst 0
+ifeq 4
+iconst 0
+goto 5
+iconst 1
+print
+pop
+iconst 5
+ifne 11
+iconst 0
+goto 12
+iconst 1
+print
+pop
+iconst -3
+iflt 18
+iconst 0
+goto 19
+iconst 1
+print
+pop
+iconst 3
+ifgt 25
+iconst 0
+goto 26
+iconst 1
+print
+pop
+iconst 0
+ifle 32
+iconst 0
+goto 33
+iconst 1
+print
+pop
+iconst 0
+ifge 39
+iconst 0
+goto 40
+iconst 1
+print
+pop
+iconst -5
+ifgt 46
+iconst 0
+goto 47
+iconst 1
+print
+pop
+halt
+.endclass

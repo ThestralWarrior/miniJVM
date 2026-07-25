@@ -1,0 +1,16 @@
+.class Adder
+.method add 2
+load 1
+load 2
+iadd
+ireturn
+.endclass
+.class Main
+.method main
+new Adder
+iconst 10
+iconst 20
+invokevirtual add 2
+print
+halt
+.endclass
