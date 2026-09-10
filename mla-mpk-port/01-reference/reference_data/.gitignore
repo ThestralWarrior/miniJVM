@@ -1,0 +1,3 @@
+# Captured tensors, ~41 MB. Deterministic from --seed, so regenerated rather
+# than tracked:  python ../mla_decode_reference.py --seed 1234
+*.pt
