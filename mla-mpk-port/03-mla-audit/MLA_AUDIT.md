@@ -69,8 +69,19 @@ page table and writes a dense `[seq_len, 576]` buffer
 sees a page. The kernel is templated `<D_K, D_V, PAGE_SIZE, ...>`
 (`:36-40`), all three values read from config.
 
-**Reuse.** Task 1 already exercised `PAGE_SIZE=128` at a non-aligned length
-(1000), so this is validated behavior, not just an untested code path.
+One invariant travels with this and is easy to break. `k_pe_out` is allocated
+`[mbt, 128]`, padded up from the real 64, because the SM100 linear kernel tiles
+output in 128 rows (`builder.py:301-307`, and the padding is applied in both the
+FP8 and the BF16 weight branches, `:637-666`). Both gather registrations
+hardcode a matching stride, `constexpr int k_pe_row_stride = 128`
+(`task_register.cc:4602` for gather, `:4658` for the split variant), overriding
+the template default of `D_K - D_V = 64`. Allocating `k_pe_out` as `[mbt, 64]`
+because `qk_rope_head_dim` is 64 would look natural and would silently read the
+wrong rows for every token after the first.
+
+**Reuse**, provided the 128 padding and the two `k_pe_row_stride` constants stay
+in agreement. Task 1 already exercised `PAGE_SIZE=128` at a non-aligned length
+(1000), so the paging itself is validated behavior.
 
 ## 3. q_nope / q_rope handling
 
@@ -138,9 +149,36 @@ float const _sm = (1.0f / sqrtf(192.0f)) * _mscale * _mscale;
 
 Substituting `mscale_all_dim = 0.707` gives `_sm = 0.1147213868`, which matches
 HuggingFace's `softmax_scale` for Coder-V2-Lite exactly (V3's value is
-0.1352337789). Six call sites carry this literal; a seventh
-(`task_register.cc:4102`, prefill TP8) omits mscale entirely and should be
-brought in line while this is touched.
+0.1352337789). Six sites carry this literal, one per registration:
+`register_mla_decode_sm100_task:3913`, `register_mla_prefill_sm100_task:4019`,
+`register_mla_mtp_decode_sm100_task:4171`, and the tp2/tp4/tp8 decodes at
+`:4927`, `:5014`, `:5107`. Only the sites for paths actually registered need to
+change, so on the TP8 route the required set is two: `:5107` for decode and
+`:4019` if prefill is used. A seventh site,
+`register_mla_prefill_tp8_sm100_task:4102`, uses bare `1.0f / sqrtf(192.0f)`
+with no mscale at all and matches neither model.
+
+**One defect comes with the TP8 route.** TP8 pads `Q_LEN` up to even
+(`persistent_kernel.py:1643`, `q_len = (q_len_real + 1) & ~1`). The decode
+kernel masks the padding query correctly, `effective_len = 0` when
+`actual_q_tid >= Q_LEN_real` (`mla_mtp_decode_tp8_sm100.cuh:346-356`), so it
+contributes nothing. The merge does not: its signature carries no `Q_LEN_real`
+(`:712-721`), the registration passes it only the padded value
+(`task_register.cc:5150`), and it both bounds-checks and strides on that padded
+value:
+
+```cpp
+// mla_mtp_decode_tp8_sm100.cuh:744, 770
+if (actual_q >= Q_LEN || q_in_group >= qpg || d >= D_V) return;
+int o_base = (bi * Q_LEN + actual_q) * NUM_HEADS * D_V + h * D_V;
+```
+
+`attn_out` is allocated `(mbt, num_local_q_heads * v_head_dim)` with no padding
+and no world_size branch (`builder.py:379-383`). So at `mbt = 1`, the case that
+matters for decode, `Q_LEN` is 2 and the merge writes query row 1 at byte offset
+`8192 * 2` into an 8192-element buffer. The values written are zeros, but they
+land past the end of the tensor. Any odd `mbt` hits this; even `mbt` happens to
+fit. TP2 and TP4 do not pad and are unaffected.
 
 ## 5. Reductions
 
@@ -160,8 +198,10 @@ dynamic SMEM budget was cut specifically to accommodate this,
 instead streams a single running max/sum pass with no SMEM staging and no
 split ceiling.
 
-**Reuse the TP8 merge.** Same reasoning as section 4: it is already built for
-16 heads and it removes the 4096-token ceiling for free.
+**Reuse the TP8 merge**, with the padded-query fix from section 4 applied to it.
+It is already built for 16 heads and it removes the 4096-token ceiling for free.
+The fix is small: either give the merge `Q_LEN_real` and use it for the bound
+and the stride, or allocate `attn_out` with padded rows.
 
 ## 6. Output handling
 
@@ -203,10 +243,38 @@ Coder-V2-Lite has `q_lora_rank = None` and a single `q_proj` of
 absorption call is mathematically correct, but the builder graph currently
 emits the multi-step Q path unconditionally.
 
-One thing that does *not* need porting: `_fp8_linear` already falls back to a
-plain BF16 linear when `weight_scale is None` (`builder.py:118-131`), and the
-absorption code already branches on `is_fp8(...)` (`demo.py:477-484`). A BF16
-checkpoint flows through the existing linear path unchanged.
+`_fp8_linear` already falls back to a plain BF16 linear when
+`weight_scale is None` (`builder.py:118-131`), and the absorption code already
+branches on `is_fp8(...)` (`demo.py:477-484`), so a BF16 checkpoint does reach
+the existing linear path without new code. But it does not flow through
+*unchanged*, because the grid clamp lives only in the FP8 branch:
+
+```python
+# builder.py:135-141, FP8 branch only
+output_size = weight.dim(0)
+max_grid = output_size // 128          # BLOCK_N / MMA_M
+...
+grid_dim = (min(max_grid, max(grid_dim[0], target_grid_x)), grid_dim[1], grid_dim[2])
+```
+
+The BF16 branch passes the caller's `grid_dim` straight through, and the caller
+computes it with `grid_for_rmsnorm_linear_layer` (`models/utils.py:3-15`), which
+only knows about divisibility by 96 or 64. Per-task output slices for
+Coder-V2-Lite on the BF16 path come out as:
+
+```
+q_proj absorbed   out=9216  grid=96  ->  96 rows/task
+kv_a_latent       out= 512  grid=64  ->   8 rows/task
+o_proj_fused      out=2048  grid=64  ->  32 rows/task
+kv_a_rope         out= 128  grid=1   -> 128 rows/task   (explicit grid, fine)
+```
+
+against `MMA_M = 128` in `register_linear_sm100_task:2016`. V3 never sees this
+because the FP8 clamp lands every one of its MLA linears on exactly 128. Qwen3
+does run BF16 linears at 64 rows per task, so slices below 128 evidently work to
+some degree, but 8 is well outside anything currently exercised. The safe move
+is to mirror the FP8 clamp in the BF16 branch, or pass explicit grids, rather
+than assume it holds.
 
 ## 8. Architecture-specific SM100 assumptions
 
@@ -231,29 +299,81 @@ All Blackwell-dependent, none model-dependent:
 **Reuse unchanged.** This also means the port has no path on SM90/SM80; it is
 B200-only by construction, same as the V3 implementation it is built from.
 
+## 9. Operations in the layer that the component list does not name
+
+Enumerating every call in `_build_mla_attention_layer` (`builder.py:563-792`)
+turns up three more things that have to be accounted for.
+
+**RMSNorm**, twice per layer: `q_a_layernorm` on the Q latent and
+`kv_a_layernorm` on `c_latent` (`builder.py:579-583`, `:682-686`). The second is
+specifically part of MLA. On B200 `rmsnorm_layer` dispatches to
+`rmsnorm_hopper` (`persistent_kernel.py:667`), whose constraints are
+`HIDDEN_DIM % NUM_THREADS == 0` with `NUM_THREADS = 256`, and
+`HIDDEN_DIM % TILE_SIZE == 0`. Both Coder-V2-Lite sizes clear them: 2048 gives
+`CHUNK_SIZE = 8`, `TILE_SIZE = 2048`; 512 gives `CHUNK_SIZE = 2`,
+`TILE_SIZE = 512`. **Reuse.** `q_a_layernorm` disappears entirely, since
+`q_lora_rank = None` means there is no Q latent to normalize.
+
+**The prefill path**, `mla_kv_gather_split_layer` plus `mla_prefill_layer`
+(`builder.py:705-731`), gated on `_use_prefill = mbt >= 32` (`:245`). Worth
+checking because `mla_prefill_sm100.cuh` has no `NUM_HEADS` constant at all: its
+constants are `PF_D_CKV=512, PF_D_KPE=64, PF_D_QK=576, PF_D_V=512, PF_BM=64,
+PF_BN=64`, and head count arrives as `params[0]` plus a grid axis
+(`register_mla_prefill_sm100_task:4005`, grid `(num_local_q_heads,
+num_q_blocks, B)`). **Reuse**, already head-count agnostic. It is also optional
+for a first correct result: below `mbt = 32` prefill is never registered and
+prompt tokens go through the decode path one at a time, which is slow but
+correct.
+
+**Partial-buffer sizing** (`builder.py:344-362`) branches on
+`world_size > 1`, and only that branch accounts for the TP8 `Q_LEN` padding
+(`_q_for_groups = mbt + (mbt % 2) if world_size == 8`). Driving TP8 kernels at
+`world_size = 1` takes the other branch, which sizes from `_hpb = 128 // mbt`.
+At `mbt = 1` both branches happen to produce 32 blocks, and at larger `mbt` the
+single-GPU branch over-allocates rather than under-allocates, so this is not a
+correctness hazard as it stands. **Adapt** so the sizing is deliberate rather
+than coincidental.
+
 ---
 
 # Reuse / adapt / new table
 
-| Component | Verdict | Basis |
-|---|---|---|
-| Cache layout (`[layers, pages, page_size, 576]`) | **Reuse** | Row layout and width are model-independent; `ckv_kpe_dim` already read from config. |
-| Paging scheme (indptr/indices buffers, page-table walk) | **Reuse** | Gather kernel is templated on `<D_K, D_V, PAGE_SIZE>`; paging never reaches the attention kernel. |
-| q_nope / q_rope handling (post-absorption 576-wide Q) | **Reuse** | Positional split, 9x64 dot product; unaffected by head count or hidden size. |
-| RoPE application | **New** | Not implemented anywhere in the MPK MLA path: tables precomputed but unused, no rotary task registered, no kernel takes cos/sin. Also needs interleaved-pair rotation and YaRN scaling, not the half-split/no-YaRN form currently precomputed. |
-| Latent-space attention computation | **Adapt** | Use the TP8 kernel (`mla_mtp_decode_tp8_sm100.cuh`) as the base: already `NUM_HEADS=16`, correct Q descriptor recovery, no NVSHMEM dependency. Only the softmax-scale constant (`mscale_all_dim` 1.0 -> 0.707, six call sites) needs to change. |
-| Reductions (split-KV merge) | **Reuse** | TP8 merge streams online-softmax with no SMEM staging and no context-length ceiling, unlike the TP=1 merge's 4096-token cap. |
-| Output handling (merge output -> o_proj input) | **Reuse** | Shape `[B*Q_LEN, heads, D_V]` and fused-o_proj design are model-independent. |
-| Weight absorption: K into Q | **Reuse** | `absorb_kv_into_q` math is parameterized; only needs `q_lora_rank -> hidden_size`. |
-| Weight absorption: V into o_proj | **Reuse** | Post-softmax reassociation, head-count and hidden-size independent. |
-| Builder Q projection path | **Adapt** | Assumes `q_a_proj -> q_a_layernorm -> q_b_proj` (`q_lora_rank`); Coder-V2-Lite needs a single absorbed `q_proj`. |
-| FP8 / BF16 linear path | **Reuse** | `_fp8_linear` already falls back to BF16 automatically when no weight scale is present. |
-| SM100-specific machinery (tcgen05, TMA, warp specialization, SMEM budget) | **Reuse** | Entirely architecture-dependent, not model-dependent. |
-| Coder-V2-Lite model builder | **New** | 27 layers, `first_k_dense_replace=1`, 64 routed + 2 shared experts, `q_lora_rank=None`; no existing builder covers this shape. |
-| Weight converter | **New** | BF16 checkpoint (no FP8 dequant stage), no `q_a_proj` split, different expert/shard layout. |
+Verdicts assume the TP8 kernel pair as the decode base (section 4). "Required"
+marks what must be done to get correct decode output; the rest is either already
+correct or only needed for prefill throughput.
 
-**Summary: no new CUDA kernel is required.** Every tensor-core kernel involved
-(gather, decode, reduce) already exists in a form whose shapes match
-Coder-V2-Lite exactly once the TP8 variant is used as the base. The three
-"new" items are a rotation stage, a model builder, and a weight converter,
-none of which touch the kernel layer.
+| # | Operation | Verdict | What it takes |
+|---|---|---|---|
+| 1 | Paged cache layout `[layers, pages, page_size, 576]` | **Reuse** | Nothing. `ckv_kpe_dim` already read from config. |
+| 2 | Paging metadata and page-table walk | **Reuse** | Nothing. Gather is templated on `<D_K, D_V, PAGE_SIZE>`. |
+| 3 | `k_pe` 128-padding and `k_pe_row_stride` | **Reuse** | Nothing, but load-bearing: keep `k_pe_out` at `[mbt, 128]` and both `k_pe_row_stride = 128` constants (`task_register.cc:4602, 4658`) in agreement. Allocating `[mbt, 64]` silently corrupts every token after the first. |
+| 4 | KV gather kernel | **Reuse** | Nothing. |
+| 5 | Split gather (prefill) | **Reuse** | Nothing. |
+| 6 | q_nope / q_rope handling (fused 576-wide Q) | **Reuse** | Nothing. Positional split, unaffected by head count. |
+| 7 | RoPE application | **New**, required | Not present anywhere in the MPK MLA path. Needs interleaved-pair rotation and YaRN scaling, plus one rotation task inserted between `kv_a_layernorm` and gather. |
+| 8 | Decode kernel body | **Reuse** | Nothing. `mla_mtp_decode_tp8_sm100.cuh` is already `NUM_HEADS=16, D_K=576, D_V=512` with no multi-GPU coupling (no nvshmem, rank or world_size reference in the file). |
+| 9 | Q/KV TMA descriptors for TP8 | **Reuse** | Nothing. `tma.cuh:1302-1311` already recovers the flat `[mbt, H*576]` shape with `num_heads = 16`. |
+| 10 | Softmax scale constant | **Adapt**, required | `mscale_all_dim` 1.0 to 0.707, giving `_sm = 0.1147213868`. Two sites required on this route (`task_register.cc:5107` decode, `:4019` prefill); six carry the literal in total. `:4102` separately omits mscale and matches neither model. |
+| 11 | Split-KV merge | **Adapt**, required | Body is reusable and removes the TP=1 merge's 4096-token ceiling, but the padded-query write must be fixed first: give `mla_mtp_tp8_reduce` `Q_LEN_real` for its bound and stride, or allocate `attn_out` with padded rows. At odd `mbt` it currently writes past the end of `attn_out`. |
+| 12 | Output handling (merge output into o_proj) | **Reuse** | Nothing, once row 11 is fixed. Shape `[B*Q_LEN, heads, D_V]` matches `attn_out` by construction. |
+| 13 | RMSNorm (`kv_a_layernorm`) | **Reuse** | Nothing. `rmsnorm_hopper` constraints hold at 512 and 2048. `q_a_layernorm` disappears with `q_lora_rank = None`. |
+| 14 | Weight absorption: K into Q | **Reuse** | Call with `q_lora_rank -> hidden_size`; the bmm is unchanged. |
+| 15 | Weight absorption: V into o_proj | **Reuse** | Same math, BF16 inputs, fused weight `[2048, 8192]`. |
+| 16 | Builder Q projection path | **Adapt**, required | Drop `q_a_proj` and `q_a_layernorm`; single absorbed `q_proj` at `[H*576, 2048]`. |
+| 17 | BF16 linear dispatch | **Reuse** | Nothing. `_fp8_linear` already falls back when `weight_scale is None`. |
+| 18 | Linear grid sizing on the BF16 path | **Adapt**, required | The 128-row clamp exists only in the FP8 branch (`builder.py:135-141`). Unclamped, `grid_for_rmsnorm_linear_layer` gives 8 rows per task for `kv_a_latent` and 32 for `o_proj_fused`, against `MMA_M = 128`. Mirror the clamp or pass explicit grids. |
+| 19 | Partial-buffer sizing | **Adapt** | `builder.py:344-362` only handles TP8's `Q_LEN` padding in the `world_size > 1` branch. Not a correctness hazard at `world_size = 1` (the other branch over-allocates), but should be made deliberate. |
+| 20 | Prefill path (`mla_prefill_sm100`) | **Reuse** | Nothing. No `NUM_HEADS` constant; head count is `params[0]` plus a grid axis. Optional for a first correct result, since below `mbt = 32` prompt tokens run through decode. |
+| 21 | SM100 machinery (tcgen05, TMA, warp specialization, SMEM budget) | **Reuse** | Nothing. Architecture-dependent, not model-dependent. |
+| 22 | Coder-V2-Lite model builder | **New**, required | 27 layers, `first_k_dense_replace=1`, 64 routed + 2 shared experts, `hidden_size=2048`, `num_heads=16`, `q_lora_rank=None`, and dispatch to the TP8 kernel pair at `world_size=1`. |
+| 23 | Weight converter | **New**, required | BF16 checkpoint (no FP8 dequant stage), no `q_a_proj` split, different expert and shard layout. |
+
+Totals: 14 reuse, 6 adapt, 3 new. Of these, 8 are required for correct decode
+output: rows 7, 10, 11, 16, 18, 19 (advisory), 22, 23.
+
+**No new CUDA kernel is required.** Every tensor-core kernel in the path
+(gather, decode, merge, prefill) already exists at shapes that match
+Coder-V2-Lite once the TP8 variant is the decode base. The three new items are a
+rotation stage, a model builder and a weight converter, none of which touch the
+kernel layer. The two changes most likely to be missed are rows 3 and 18, both
+of which look like harmless simplifications and are not.
