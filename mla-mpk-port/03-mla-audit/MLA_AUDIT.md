@@ -1,64 +1,64 @@
-# MLA audit notes
+# MLA implementation notes
 
-Went through Mirage's MLA path (`mirage`, `mpk` branch) end to end to see what carries over to Coder-V2-Lite. Short version: no new CUDA kernel needed for the attention math itself, but RoPE isn't implemented anywhere in this path, and there are two small bugs worth fixing before trusting the fast route. Table at the bottom.
+Scope: MLA path in Mirage's `mpk` branch (built for DeepSeek-V3), compared against DeepSeek-Coder-V2-Lite's config and HuggingFace implementation.
 
 ## Cache layout
 
-Mirage keeps one combined bf16 tensor per layer, one row per cached token: 512 numbers of compressed latent, 64 numbers of rope key, 576 total. Built in `demo.py`, filled in by `mla_kv_cache_gather_sm100.cuh`.
+One bf16 tensor per layer, one row per cached token: 512 values of compressed latent, 64 values of rope key, 576 total. Allocated in `demo.py`. Populated by `mla_kv_cache_gather_sm100.cuh`.
 
-Lite's `kv_lora_rank` and `qk_rope_head_dim` are the same 512 and 64 as V3. Same row, same layout. Nothing to change here.
+Coder-V2-Lite's `kv_lora_rank` and `qk_rope_head_dim` are 512 and 64, the same as V3. Row layout is identical between the two configs.
 
-One thing to watch, tied to this but not really "layout": the rope part gets stored padded to 128 slots instead of 64, because the linear kernel that produces it wants 128-row tiles. Two places hardcode that 128, the cache allocation and the gather kernel's registration, and they have to agree. Don't shrink the padding to 64 without touching both.
+The rope portion is stored padded to 128 slots; the underlying value is 64. The padding value is hardcoded in two places: the cache tensor allocation and the gather kernel's task registration.
 
 ## Paging
 
-Standard paged-KV setup: index buffers per request (`qo_indptr`, `paged_kv_indptr`, `paged_kv_indices`, `paged_kv_last_page_len`), page size fixed at compile time. The gather kernel is the only place that ever looks at a page. It walks the table once per step and writes everything into one flat buffer. Nothing past gather knows pages exist.
+Per-request index buffers: `qo_indptr`, `paged_kv_indptr`, `paged_kv_indices`, `paged_kv_last_page_len`. Page size is a compile-time constant. The gather kernel is the only component that reads the page table; it produces one flat buffer per step. No other kernel in the path reads paged indices.
 
-Already exercised at page size 128 with a non-aligned sequence length in the Task 1 harness, so this part is validated, not just theoretical. No change needed for Lite.
+Page size 128 with a non-page-aligned sequence length (1000) was tested in the Task 1 reference harness. No difference between V3 and Lite in this component.
 
 ## q_nope / q_rope handling
 
-After the K weight gets folded into Q offline, query is one 576-wide row per head. The 512/64 split is positional, not a real tensor split. The attention kernel treats it as one long dot product done in chunks.
+Post-absorption, query is a single 576-wide tensor per head. The 512/64 nope/rope split is positional; the attention kernel processes it as one dot product across 9 chunks of 64.
 
-Same split for Lite, no change needed.
+Same split, same chunking, same shapes for Lite.
 
-What isn't there: RoPE. `builder.py` builds a table of rotation angles (`rope_cos` / `rope_sin`) and hands it to the GPU, but nothing ever reads that table back. No task in the graph applies rotation, no kernel takes a cos/sin input. It's prepped and unused. This is the real gap, not a tweak, needs a new step in the graph and a new kernel behind it.
+`builder.py` computes a table of rotation angles (`rope_cos`, `rope_sin`) and attaches it as a graph input. No task in the graph reads that tensor. No MLA kernel signature takes a cos or sin argument. Rotation is not applied to query or key anywhere in this path.
 
 ## Latent-space attention
 
-Two candidate kernels for the actual softmax(QK^T)V math. `mla_mtp_decode_sm100.cuh` reads like the default single-GPU path and is hardcoded for 128 heads, never told otherwise even though it has a parameter for it. Its query descriptor also doesn't match the tensor shape the builder hands it, so that combination looks broken for anything other than V3's exact setup.
+`mla_mtp_decode_sm100.cuh` has `NUM_HEADS=128` as a compile-time constant. A `local_num_heads` parameter exists in the function signature but the current task registration does not pass a value for it, so the default of 128 is what runs. The kernel's Q tensor-memory-accelerator descriptor is computed assuming a `[B*Q_LEN*H, 576]` input shape; the tensor the builder passes has an unpartitioned `[mbt, H*576]` shape.
 
-`mla_mtp_decode_tp8_sm100.cuh`, named like it's for 8-way multi-GPU, has no multi-GPU code in it at all, no cross-GPU communication of any kind. It's just a 16-head attention kernel that happens to share a naming convention with the real multi-GPU kernels. 16 heads is exactly Lite's head count.
+`mla_mtp_decode_tp8_sm100.cuh` has `NUM_HEADS=16` as a compile-time constant. Contains no NVSHMEM calls, no rank checks, no cross-GPU code. Its Q descriptor computation matches the `[mbt, H*576]` shape the builder produces.
 
-Use that second one. The one real change is the softmax scale constant, computed from a YaRN scaling factor that differs between the models (1.0 for V3, 0.707 for Lite). Swap that number and the scale matches what HuggingFace computes for Lite.
+Coder-V2-Lite has 16 attention heads. The softmax scale constant embedded in the task registration is derived from YaRN's `mscale_all_dim`: 1.0 in V3's config, 0.707 in Lite's.
 
 ## Reductions
 
-Attention runs split across KV chunks (128 tokens per task) for parallelism. Each chunk produces a partial answer plus a running max/sum, and a separate merge step combines them, has to work this way because softmax needs the whole row before it's normalized.
+The KV sequence is split into 128-token chunks, one decode task per chunk. Each task writes a partial output and a log-sum-exp value. A separate merge task combines partial outputs using the log-sum-exp values, required because softmax normalization needs the full row.
 
-Two merge kernels exist, one paired with each attention kernel above. The one next to `mla_mtp_decode_sm100.cuh` keeps every chunk's numbers in shared memory, which caps total context around 4096 tokens. The one next to `mla_mtp_decode_tp8_sm100.cuh` streams instead, no such cap.
+Two merge kernels exist. `mla_mtp_decode_sm100.cuh`'s merge stores every chunk's log-sum-exp values in a fixed-size shared memory array (`MAX_SK=32`), bounding total context to 4096 tokens. `mla_mtp_decode_tp8_sm100.cuh`'s merge computes a running max and sum across chunks with no shared-memory staging and no fixed context bound.
 
-Use the streaming one, matches the attention kernel choice above. Bug in it though: it rounds the query count up to an even number for its own bookkeeping, the attention kernel masks that padding correctly but the merge kernel doesn't, so at batch size 1 (the real decode case) it writes past the end of the output buffer. Small fix, needs doing before this path is trustworthy.
+`mla_mtp_decode_tp8_sm100.cuh`'s merge rounds the query count up to an even number internally. The attention kernel masks the resulting padding row using the real, unpadded query count. The merge kernel's bounds check and output-buffer stride use the padded count. At batch size 1, the padded query count is 2; the merge writes a row for query index 1 into an output buffer sized for one query.
 
 ## Output handling
 
-Merge writes directly into the shape the output projection expects. That only works because V's decompression weight already got folded into the output projection offline (see next section), so there's no separate decompress-V step to feed.
+The merge kernel's output shape is `[B*Q_LEN, heads, D_V]`, matching the output projection's input tensor shape. This match exists because V's decompression weight is folded into the output projection weight offline; there is no separate step that expands V back into its uncompressed per-head form.
 
-Same shape logic works for Lite once the reduction bug above is fixed. Nothing extra needed here specifically.
+Same shapes for Lite.
 
 ## Weight absorption / decompression
 
-Two separate foldings happen when the checkpoint is converted, not at runtime, both in `convert.py` and `demo.py`. K's weight folds into the query projection (`absorb_kv_into_q` in `convert.py`), works because K sits before the softmax, inside the QK dot product. V's weight folds into the output projection at load time in `demo.py`, works because V sits after the softmax and the math still reassociates correctly through that chain. Neither folding cares about head count or hidden size, both carry over untouched.
+Two weight foldings occur during checkpoint conversion, not at inference time. `absorb_kv_into_q` in `convert.py` multiplies K's decompression weight into the query projection weight, valid because K appears inside the Q·K^T product, before the softmax. `demo.py` multiplies V's decompression weight into the output projection weight at load time, valid because V appears after the softmax and the matrix product is associative across that boundary. Neither computation references head count or hidden size.
 
-What's different for Lite: V3 compresses its query through an extra small linear layer and a norm step before the main projection. Lite skips that, one projection straight from the hidden state. The absorption math doesn't change, but the part of `builder.py` that assumes the extra step always exists needs to skip it for Lite.
+V3's query path is `q_a_proj -> q_a_layernorm -> q_b_proj`, three steps through an intermediate `q_lora_rank`-sized tensor. Lite's config sets `q_lora_rank` to `None`; HuggingFace's implementation for that config uses a single `q_proj` with no intermediate step. `builder.py`'s `_build_mla_attention_layer` emits the three-step form unconditionally.
 
-Separate issue: Lite's checkpoint is plain bf16, V3's is fp8. The linear-layer helper (`_fp8_linear` in `builder.py`) already has a bf16 fallback path, so that part isn't new work. But the fp8 path has a safety clamp on how work gets split across GPU tasks that the bf16 fallback is missing, so a couple of the smaller projections would get sliced thinner than the kernel's minimum tile size. Needs the same clamp added to the bf16 side.
+`_fp8_linear` in `builder.py` branches on whether a `weight_scale` tensor is present. When absent, it calls the bf16 linear task. Lite's checkpoint carries no FP8 scale tensors, so every call in this path takes that branch. The FP8 branch clamps `grid_dim` so no task processes fewer than 128 output rows. The bf16 branch does not apply this clamp; it uses `grid_for_rmsnorm_linear_layer`'s output directly, which for `kv_a_latent` (output size 512) produces 8 rows per task.
 
 ## SM100 assumptions
 
-Tensor-memory based matrix multiply, TMA descriptors with a fixed swizzle width, one warp loading data while another does the math, a shared-memory budget sized for what Blackwell has available. None of it reads a model-specific number anywhere.
+`tcgen05` tensor memory allocation and MMA instructions, TMA descriptors with 128-byte swizzle, a two-warp producer/consumer split for load and compute, and a shared memory budget computed for SM90 and above (roughly 201 KB after a 16 KB static allocation tied to `MAX_SK=32`). None of these values are read from model config.
 
-Carries over untouched for Lite. Also means none of this runs on anything but B200-class hardware, same as today.
+Unchanged between V3 and Lite. No SM90 or SM80 code path exists for MLA in this tree.
 
 ---
 
@@ -66,18 +66,18 @@ Carries over untouched for Lite. Also means none of this runs on anything but B2
 
 | component | keep / change / new | what to do |
 |---|---|---|
-| KV cache layout | keep | nothing |
-| paging / gather | keep | nothing, just don't touch the k_pe padding without updating both hardcoded spots |
-| q_nope / q_rope split | keep | nothing |
-| RoPE | new | add a rotation step to the graph, plus the kernel behind it. doesn't exist today |
-| attention kernel | change | switch to `mla_mtp_decode_tp8_sm100.cuh`, swap one softmax-scale constant |
-| reduction / merge | change | switch to the matching merge kernel, fix the batch-size-1 out-of-bounds write first |
-| output handling | keep | nothing, depends on the reduction fix |
-| weight absorption (K, V) | keep | math carries over as-is |
-| query projection path | change | drop the extra compression step Lite doesn't have |
-| bf16 linear path | change | add the task-size clamp the fp8 path already has |
-| SM100 kernel machinery | keep | nothing |
-| model builder | new | no `deepseek_v3`-style builder exists for this model yet |
-| weight converter | new | no `convert.py`-style script exists for this model yet |
+| KV cache layout | keep | no difference between configs |
+| paging / gather | keep | rope padding value (128) is hardcoded in two places |
+| q_nope / q_rope split | keep | no difference between configs |
+| RoPE | new | no rotation task or kernel exists in the current path |
+| attention kernel | change | `mla_mtp_decode_tp8_sm100.cuh` matches Lite's head count and Q shape; `mla_mtp_decode_sm100.cuh` does not. Softmax scale constant differs by `mscale_all_dim` |
+| reduction / merge | change | `mla_mtp_decode_tp8_sm100.cuh`'s merge has no context-length bound; it has the batch-size-1 output bounds issue described above |
+| output handling | keep | output shape matches the merge kernel's output shape |
+| weight absorption (K, V) | keep | folding math does not reference head count or hidden size |
+| query projection path | change | Lite's config has `q_lora_rank=None` (single `q_proj`); `builder.py` emits V3's three-step form unconditionally |
+| bf16 linear path | change | bf16 branch of `_fp8_linear` has no 128-row task-size clamp; the FP8 branch does |
+| SM100 kernel machinery | keep | no model-specific values referenced |
+| model builder | new | no `deepseek_v3`-style builder exists for this model |
+| weight converter | new | no `convert.py`-style script exists for this model |
 
-Net: attention, reduction, gather, and the SM100 plumbing are all reusable once the two small bugs above are fixed. Real new work is RoPE, the builder, and the converter.
+keep: 6. change: 4. new: 3.
