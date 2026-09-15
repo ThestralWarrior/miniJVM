@@ -1,201 +1,179 @@
-# MLA implementation design, DeepSeek-Coder-V2-Lite on MPK
+# MLA implementation design: DeepSeek-Coder-V2-Lite on MPK
 
-Target: single GPU, B200/SM100, decode path. Config: H=16, hidden=2048,
-kv_lora_rank=512, qk_rope_head_dim=64, qk_nope_head_dim=128, v_head_dim=128,
-q_lora_rank=None, mscale_all_dim=0.707.
+Single GPU, B200 / SM100, decode path.
 
-Symbols: B = max_num_batched_requests, T = max_num_batched_tokens,
-S = max_seq_length, P = page size (128), NP = max_num_pages, L = layers (27).
+Config: 16 heads, hidden 2048, kv_lora_rank 512, qk_rope_head_dim 64,
+qk_nope_head_dim 128, v_head_dim 128, q_lora_rank None, mscale_all_dim 0.707.
 
-## 1. Logical interface and shapes
+Symbols: B requests, T tokens per step, S max sequence length, P page size
+(128), NP pages, L layers (27), H heads (16).
 
-```
-mla_layer(q_nope, q_rope, latent_cache, rope_cache, page_table) -> attn_output
-```
+## Interface
 
-| tensor | shape | dtype | notes |
-|---|---|---|---|
-| `q_nope` | `[T, H, 512]` | bf16 | absorbed; W_UK already folded in |
-| `q_rope` | `[T, H, 64]` | bf16 | rotated before entry |
-| `latent_cache` | `[L, NP, P, 512]` | bf16 | view into the combined cache |
-| `rope_cache` | `[L, NP, P, 64]` | bf16 | view into the combined cache |
-| `page_table` | 4 int32 buffers | int32 | see section 3 |
-| `attn_output` | `[T, H, 512]` | bf16 | absorbed; feeds fused `o_proj` |
+`mla_layer(q_nope, q_rope, latent_cache, rope_cache, page_table) -> output`
 
-Physical form differs from the logical one in two places, both deliberate.
+| tensor | shape | dtype |
+|---|---|---|
+| q_nope | `[T, H, 512]` | bf16 |
+| q_rope | `[T, H, 64]` | bf16 |
+| latent_cache | `[L, NP, P, 512]` | bf16 |
+| rope_cache | `[L, NP, P, 64]` | bf16 |
+| page_table | 4 buffers | int32 |
+| output | `[T, H, 512]` | bf16 |
 
-`q_nope` and `q_rope` are one tensor, `[T, H*576]`, with the 512 and 64 parts
-adjacent per head. The decode kernel reads a single 576-wide row per head and
-computes one dot product across 9 chunks of 64. Keeping them separate would
-require two TMA descriptors and two loads per tile. The split form is produced
-only for the prefill kernel, which takes them as distinct arguments.
+Physical layout differs in two places. `q_nope` and `q_rope` are one tensor,
+`[T, H*576]`, nope first, so the decode kernel reads one 576-wide row per head
+and runs a single dot product. `latent_cache` and `rope_cache` are one tensor,
+`[L, NP, P, 576]`, at offsets 0 and 512. Splitting either would cost two TMA
+descriptors and two loads per tile.
 
-`latent_cache` and `rope_cache` are slices of one `[L, NP, P, 576]` tensor at
-offsets 0 and 512. Same reason: one contiguous row per token, one descriptor.
+Output is 512 wide per head rather than 128 because V's decompression is folded
+into `o_proj`.
 
-## 2. Cache layout
+## Cache layout
 
-`[L, NP, P, 576]` bf16, one row per cached token, `[c_latent(512) | k_pe(64)]`.
-Per token per layer: 1152 bytes. Across 27 layers: 31104 bytes. At S=4096:
-127 MB per request.
+`[L, NP, P, 576]` bf16. One row per cached token: 512 latent, then 64 rope.
+127 MB per request at S=4096 across 27 layers.
 
-`k_pe` is written into the cache post-rotation. `c_latent` is written
-post-`kv_a_layernorm`. Neither is re-expanded at read time.
+`k_pe` is written after rotation, the latent after `kv_a_layernorm`. Neither is
+expanded on read.
 
-Staging buffers that feed the cache are `c_latent_out [T, 512]` and
-`k_pe_out [T, 128]`. The 128 is padding over the real 64, required because the
-SM100 linear kernel tiles output in 128 rows. The gather task registration
-carries a matching `k_pe_row_stride = 128`. Both values change together or
-neither does.
+The staging buffer for `k_pe` is `[T, 128]`, padded from 64, because the SM100
+linear kernel emits 128-row tiles. The gather task registration carries a
+matching stride of 128. The two change together.
 
-## 3. Page-table layout
+## Page table
 
-Four int32 buffers, all host-written per step:
+Four int32 buffers, written by the host each step.
 
 | buffer | length | contents |
 |---|---|---|
 | `qo_indptr` | B+1 | prefix sum of new tokens per request |
 | `paged_kv_indptr` | B+1 | prefix sum of pages per request |
 | `paged_kv_indices` | NP | page ids, concatenated per request |
-| `paged_kv_last_page_len` | B | fill level of each request's final page |
+| `paged_kv_last_page_len` | B | fill level of each request's last page |
 
-Sequence length is derived, not stored:
-`seq_len = (num_pages - 1) * P + last_page_len`.
+Sequence length is derived: `(num_pages - 1) * P + last_page_len`.
 
-## 4. RoPE placement
+## RoPE
 
-Two insertion points, both before the cache write and before attention:
+Two insertion points, both before the cache write:
 
-- `q_rope`: after the Q projection, on the trailing 64 dims per head.
-- `k_pe`: after `kv_a_proj`, before `mla_kv_gather_layer` writes it to the cache.
+- `q_rope`, after the Q projection
+- `k_pe`, after `kv_a_proj`, before gather
 
-`c_latent` and `q_nope` are never rotated.
+`q_nope` and the latent are not rotated.
 
-Convention. HuggingFace's DeepSeek V2 `apply_rotary_emb` builds complex pairs
-from adjacent elements (`reshape(..., -1, 2)` then `view_as_complex`), which is
-interleaved-pair rotation. Mirage's existing rotary kernels use NeoX half-split
-with duplicated cos/sin tables. The two are related by a permutation of the 64
-rope dims: even indices first, then odd.
+Nothing in the current MLA path does this. At upstream HEAD, `builder.py` builds
+cos/sin tables and nothing reads them, no MLA kernel takes a cos or sin
+argument, and the only rotary task in the graph belongs to a different model.
 
-That permutation is applied offline to the weight rows that produce the rope
-lanes, in both the Q projection and `kv_a_proj`. Runtime cost is zero, and
-nothing downstream needs un-permuting: the rope lanes appear only inside the
-Q·K^T dot product, which is invariant under a permutation applied to both
-sides. The 512 latent dims, which do reach the output, are untouched.
+HuggingFace rotates interleaved pairs: adjacent elements form one complex
+number. Mirage's kernels rotate half-split: element `i` pairs with `i+32`.
+Convert by permuting the 64 rope rows of both weight matrices offline, even
+indices then odd. Attention scores are unchanged, because the rope lanes appear
+only inside Q·K^T, which is invariant to the same permutation on both sides.
+The 512 latent dims are untouched.
 
-Tables are built at load time from HuggingFace's own module rather than
-reimplemented, which keeps the YaRN frequency ramp and `attention_scaling` out
-of our code:
+Tables come from HuggingFace's own rotary module, so YaRN is not reimplemented:
 
 ```python
-freqs_cis = DeepseekV2RotaryEmbedding(cfg)(dummy, position_ids)  # [1, S, 32] complex
-cos = torch.cat([freqs_cis.real, freqs_cis.real], dim=-1)        # [S, 64]
-sin = torch.cat([freqs_cis.imag, freqs_cis.imag], dim=-1)        # [S, 64]
+freqs_cis = DeepseekV2RotaryEmbedding(cfg)(x, position_ids)   # [1, S, 32] complex
+cos = torch.cat([freqs_cis.real, freqs_cis.real], dim=-1)     # [S, 64]
+sin = torch.cat([freqs_cis.imag, freqs_cis.imag], dim=-1)
 ```
 
-Both halves duplicated with no sign flip. The sign lives in the kernel's
-`rot = (i < HALF) ? -nv[i+HALF] : nv[i-HALF]`. The current unused
-`_precompute_rope_embeddings` emits `cat([-sin, sin])`, which matches a
-different kernel convention and is wrong for this one.
+Both halves duplicated, no sign flip. The sign lives in the kernel.
 
-## 5. Partial-page behavior
+## Partial pages
 
-Only the last page of a request is partially filled; `paged_kv_last_page_len`
-records how far. The gather task computes `seq_len` from it, then for each new
-token writes at `page_indices[seq_pos / P]`, offset `seq_pos % P`, with
-`seq_pos` starting at `seq_len - num_new_tokens`.
+Only a request's last page is partially filled. `paged_kv_last_page_len` records
+how far.
 
-The dense buffer gather produces is exactly `seq_len` rows, so downstream
-kernels never see page boundaries or padding. Split-KV chunking operates on
-that dense length: `num_splits = ceil(seq_len / 128)`, and the final chunk is
-short whenever `seq_len % 128 != 0`. The decode kernel masks it with
-`effective_len`. No separate partial-page path exists or is needed.
+Gather writes each new token at `page_indices[seq_pos / P]`, offset
+`seq_pos % P`, starting from `seq_len - num_new_tokens`. It exits early unless
+the request has at least one page, one new token, and nonzero length.
 
-Guard: gather exits early unless `num_pages > 0 && num_new_tokens > 0 &&
-seq_len > 0`.
+The dense buffer it produces is exactly `seq_len` rows, so nothing downstream
+sees pages or padding. Chunking runs on that length, and the last chunk is
+short whenever `seq_len % 128` is nonzero. The decode kernel masks it. There is
+no separate partial-page path.
 
-## 6. Weight-absorption math
+## Weight absorption
 
-Per head, offline, at checkpoint conversion.
+Two foldings, offline, per head.
 
-K into Q. `W_UK` is the `qk_nope_head_dim` slice of `kv_b_proj`, shape
-`[128, 512]`. With `q_nope = W_Q_nope · h` and `k_nope = W_UK · c`:
+K into Q. `W_UK` is the first 128 rows of `kv_b_proj`, shape `[128, 512]`.
 
 ```
-q_nope · k_nope = (W_Q_nope · h) · (W_UK · c) = ((W_UK^T W_Q_nope) · h) · c
+q_nope · k_nope = (W_Q_nope h) · (W_UK c) = ((W_UK^T W_Q_nope) h) · c
 ```
 
-so `W_Q_absorbed = W_UK^T · W_Q_nope`, shape `[512, hidden]` per head. The rope
-rows are concatenated unchanged, giving `[H*576, 2048]`. Valid because K sits
-inside the dot product, before the softmax.
+So `W_Q_absorbed = W_UK^T W_Q_nope`, `[512, 2048]` per head. Rope rows
+concatenate unchanged, giving `[H*576, 2048]`. Valid because K sits inside the
+dot product, before the softmax.
 
-V into o_proj. `W_UV` is the `v_head_dim` slice of `kv_b_proj`, shape
-`[128, 512]`. With `o = W_O · (p · W_UV^T)` for attention weights `p`:
+V into o_proj. `W_UV` is the last 128 rows of `kv_b_proj`, shape `[128, 512]`.
 
 ```
-(p · W_UV^T) · W_O^T = p · (W_UV^T W_O^T)
+(p W_UV^T) W_O^T = p (W_UV^T W_O^T)
 ```
 
-so `W_O_fused = W_O · W_UV`, shape `[2048, H*512] = [2048, 8192]`. Valid
-because V sits after the softmax and the product is associative across it.
+So `W_O_fused = W_O W_UV`, `[2048, 8192]`. Valid because V sits after the
+softmax and the product is associative across it.
 
-Neither expression references head count or hidden size. For Lite,
-`q_lora_rank=None` means the Q side folds into a single `q_proj` rather than
-`q_b_proj`; substituting `q_lora_rank -> hidden_size` is the only change.
+`kv_b_proj` is fully consumed by these two and is not shipped. Neither
+expression mentions head count or hidden size. For Lite the Q side folds into
+`q_proj`, since `q_lora_rank` is None.
 
-`kv_b_proj` is consumed entirely by these two foldings and is not shipped.
+## Task boundaries
 
-## 7. Task boundaries
+Per attention layer, in order.
 
-Three MPK tasks per attention layer, in order:
-
-| task | grid | count at B=1, T=1, S=4096 | reads | writes |
-|---|---|---|---|---|
-| `mla_kv_gather` | `(B,1,1)` | 1 | page table, `c_latent_out`, `k_pe_out`, paged cache | paged cache, `contiguous_kv [B*S, 576]` |
-| `mla_mtp_decode_tp8` | `(groups*splits, B, 1)` | 32 | `q_nope_pe`, `contiguous_kv` | `partial_o`, `partial_lse` |
-| `mla_mtp_decode_tp8_reduce` | `(D_V/2, groups, B)` | 256 | `partial_o`, `partial_lse` | `attn_out [T, H*512]` |
-
-289 tasks per layer per step, 7803 across 27 layers. Ordering is by event
-counter, not an explicit dependency walk: all 32 decode tasks must retire
-before any reduce task starts.
-
-Partials are `partial_o [blocks, 512*128]` bf16 and `partial_lse [blocks, 128]`
-fp32, where `blocks = B * groups * ceil(S/128)`. The 128 row stride is fixed
-regardless of head count, so at H=16 the buffers are 8x larger than the data in
-them. Acceptable at 4 MB per layer-step.
-
-Rotation adds a fourth task ahead of gather, or two if q and k_pe are rotated
-separately.
-
-## 8. Reusable Mirage components
-
-| component | status |
-|---|---|
-| `mla_kv_cache_gather_sm100.cuh` | templated on `<D_K, D_V, PAGE_SIZE>`, no change |
-| `mla_mtp_decode_tp8_sm100.cuh` | `NUM_HEADS=16` matches Lite, no multi-GPU code in it |
-| its merge kernel | no context-length bound; needs the batch-1 bounds fix |
-| `mla_prefill_sm100.cuh` | head count is a runtime param, no change |
-| `rmsnorm_hopper` | constraints hold at 512 and 2048 |
-| `linear_sm100` via `_fp8_linear` | bf16 fallback exists; needs the 128-row grid clamp |
-| `absorb_kv_into_q` | parameterize `q_lora_rank -> hidden_size` |
-| `dflash_norm_rope_sm100.cuh` | template `<T, NUM_HEADS, HEAD_DIM>`, NeoX, YaRN-baked tables. Fuses an RMSNorm the MLA rope lanes do not want; the rope half is the part to lift |
-
-Softmax scale is a baked literal in the task registration, derived as
-`(1/sqrt(192)) * mscale^2` with `mscale = 0.1 * mscale_all_dim * ln(40) + 1`.
-At 0.707 this is 0.1147213868, matching HuggingFace.
-
-## 9. SM90 and SM80 work
-
-No MLA kernel exists outside `tasks/blackwell/`. A Hopper or Ampere port needs:
-
-| piece | SM100 today | SM90/SM80 requirement |
+| task | grid | count at B=1, T=1, S=4096 |
 |---|---|---|
-| gather | plain `uint4` copies, `__syncthreads` | portable as-is, no change |
-| decode | tcgen05 tensor memory, `tcgen05.mma`, 3D TMA, 128B swizzle | new kernel. wgmma on SM90, mma.sync on SM80. `tasks/hopper/multitoken_paged_attention_hopper.cuh` and `tasks/hopper/wgmma.cuh` are the templates |
-| merge | streaming online softmax, no arch-specific ops | portable in principle; `tasks/ampere/merge_splitkv.cuh` already does this shape |
-| rope | none wired for MLA | `tasks/hopper/rotary_embedding_hopper.cuh` and `tasks/ampere/rotary_embedding.cuh` exist |
-| SMEM budget | 160 KB against ~201 KB | SM90 caps near 228 KB, SM80 at 164 KB. The 160 KB pipeline does not fit SM80 without reducing stage count |
-| linear, rmsnorm | sm100 variants | hopper and ampere variants already registered |
+| rope (q) | `(T, 1, 1)` | 1 |
+| rope (k_pe) | `(T, 1, 1)` | 1 |
+| gather | `(B, 1, 1)` | 1 |
+| decode | `(groups * splits, B, 1)` | 32 |
+| merge | `(D_V/2, groups, B)` | 256 |
 
-The decode kernel is the whole of the work. Everything else either ports
-unchanged or has an existing non-Blackwell variant.
+Ordering is by event counter: all 32 decode tasks retire before any merge task
+starts.
+
+Partials are `[blocks, 512*128]` bf16 and `[blocks, 128]` fp32. The 128 row
+stride is fixed regardless of head count, so at 16 heads the buffers hold 8x
+more space than data, 4 MB per layer per step.
+
+## Reusable components
+
+| component | state |
+|---|---|
+| `mla_kv_cache_gather_sm100.cuh` | templated on D_K, D_V, PAGE_SIZE. No change |
+| `mla_mtp_decode_tp8_sm100.cuh` | NUM_HEADS 16, no multi-GPU code. No change |
+| its merge kernel | no context bound. Needs the batch-1 bounds fix |
+| `mla_prefill_sm100.cuh` | head count is a runtime param. No change |
+| `rmsnorm_hopper` | constraints hold at 512 and 2048 |
+| `linear_sm100` | bf16 path needs the 128-row grid clamp the FP8 path has |
+| `absorb_kv_into_q` | parameterize q_lora_rank to hidden_size |
+| `dflash_norm_rope_sm100.cuh` | NeoX rotation with YaRN-baked tables. Fuses an RMSNorm the MLA rope lanes do not want. The rotation half is the reusable part |
+
+The softmax scale is a literal in the task registration, computed as
+`(1/sqrt(192)) * mscale^2` with `mscale = 0.1 * mscale_all_dim * ln(40) + 1`.
+At 0.707 that is 0.1147213868.
+
+## SM90 and SM80
+
+No MLA kernel exists outside `tasks/blackwell/`.
+
+| piece | today | elsewhere |
+|---|---|---|
+| gather | uint4 copies, `__syncthreads` | portable as-is |
+| decode | tcgen05, 3D TMA, 128B swizzle | new kernel. wgmma on SM90, mma.sync on SM80 |
+| merge | streaming online softmax | portable. `tasks/ampere/merge_splitkv.cuh` is the same shape |
+| rope | none for MLA | `rotary_embedding_hopper.cuh`, `rotary_embedding.cuh` exist |
+| SMEM | 160 KB against 201 KB | SM90 allows 228 KB. SM80 caps at 164 KB, so the pipeline needs fewer stages |
+| linear, rmsnorm | sm100 variants | hopper and ampere variants registered |
+
+The decode kernel is the work. Everything else ports unchanged or has a
+non-Blackwell variant.
