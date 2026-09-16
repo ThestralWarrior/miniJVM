@@ -119,3 +119,16 @@ No MLA kernel exists outside `tasks/blackwell/`.
 | linear, rmsnorm | sm100 variants | hopper and ampere variants registered |
 
 Only decode has no existing non-Blackwell version.
+
+## Work items
+
+| item | file | change |
+|---|---|---|
+| RoPE task | new `.cuh`, `task_register.cc`, `persistent_kernel.py` | extract the rotation half of `dflash_norm_rope_sm100.cuh`, apply to `q_rope` after the Q projection and `k_pe` after `kv_a_proj` |
+| merge bounds | `mla_mtp_decode_tp8_sm100.cuh` | fix the batch-1 output bounds, the padded query count leaks into the real bounds check and stride |
+| softmax scale | `task_register.cc` | set to 0.1147213868 at this model's `register_mla_*` call sites |
+| linear grid clamp | `builder.py`, `_fp8_linear` | add the 128-row clamp to the bf16 branch, it only exists on the FP8 branch today |
+| query path | new builder | emit Lite's single `q_proj`, not V3's three-step `q_a_proj -> q_a_layernorm -> q_b_proj` |
+| model builder | new file, parallel to `deepseek_v3/builder.py` | wire the task order above |
+| weight converter | new file, parallel to `demo/deepseek_v3/models/convert.py` | fold K into `q_proj`, fold V into `o_proj`, permute the rope rows even then odd, drop `kv_b_proj` |
+| verify | Task 1 reference harness | run the ported path against it, bf16 tolerance already documented there |
