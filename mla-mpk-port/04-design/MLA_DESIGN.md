@@ -83,7 +83,7 @@ cos = torch.cat([freqs_cis.real, freqs_cis.real], dim=-1)     # [S, 64]
 sin = torch.cat([freqs_cis.imag, freqs_cis.imag], dim=-1)
 ```
 
-Both halves duplicated, no sign flip. The sign lives in the kernel.
+Both halves duplicated, no sign flip. The kernel applies the sign.
 
 ## Partial pages
 
@@ -175,5 +175,5 @@ No MLA kernel exists outside `tasks/blackwell/`.
 | SMEM | 160 KB against 201 KB | SM90 allows 228 KB. SM80 caps at 164 KB, so the pipeline needs fewer stages |
 | linear, rmsnorm | sm100 variants | hopper and ampere variants registered |
 
-The decode kernel is the work. Everything else ports unchanged or has a
-non-Blackwell variant.
+Of these, only the decode kernel has no existing non-Blackwell version;
+everything else in the table ports unchanged or already has one.
