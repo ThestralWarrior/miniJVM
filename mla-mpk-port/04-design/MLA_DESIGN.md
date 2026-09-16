@@ -2,11 +2,9 @@
 
 Single GPU, B200 / SM100, decode path.
 
-Config: 16 heads, hidden 2048, kv_lora_rank 512, qk_rope_head_dim 64,
-qk_nope_head_dim 128, v_head_dim 128, q_lora_rank None, mscale_all_dim 0.707.
+Config: 16 heads, hidden 2048, kv_lora_rank 512, qk_rope_head_dim 64, qk_nope_head_dim 128, v_head_dim 128, q_lora_rank None, mscale_all_dim 0.707.
 
-Symbols: B requests, T tokens per step, S max sequence length, P page size
-(128), NP pages, L layers (27), H heads (16).
+Symbols: B requests, T tokens per step, S max sequence length, P page size (128), NP pages, L layers (27), H heads (16).
 
 ## Interface
 
@@ -21,15 +19,11 @@ Symbols: B requests, T tokens per step, S max sequence length, P page size
 | page_table | 4 buffers | int32 |
 | output | `[T, H, 512]` | bf16 |
 
-`q_nope`/`q_rope` and `latent_cache`/`rope_cache` are each one physical
-576-wide tensor, not two, one TMA load and one dot product per tile. Output
-is 512 wide per head because V's decompression is folded into `o_proj`.
+`q_nope`/`q_rope` and `latent_cache`/`rope_cache` are each one physical 576-wide tensor, not two, one TMA load and one dot product per tile. Output is 512 wide per head because V's decompression is folded into `o_proj`.
 
 ## Cache layout
 
-`[L, NP, P, 576]` bf16, 512 latent then 64 rope per row. `k_pe`'s staging
-buffer is padded to 128 (the SM100 linear kernel emits 128-row tiles); the
-gather task registration's stride has to match that padding.
+`[L, NP, P, 576]` bf16, 512 latent then 64 rope per row. `k_pe`'s staging buffer is padded to 128 (the SM100 linear kernel emits 128-row tiles); the gather task registration's stride has to match that padding.
 
 ## Page table
 
@@ -44,41 +38,25 @@ Sequence length: `(num_pages - 1) * P + last_page_len`.
 
 ## RoPE
 
-Two insertion points, before the cache write: `q_rope` after the Q
-projection, `k_pe` after `kv_a_proj`. `q_nope` and the latent are never
-rotated. Nothing on the current MLA path does this.
+Two insertion points, before the cache write: `q_rope` after the Q projection, `k_pe` after `kv_a_proj`. `q_nope` and the latent are never rotated. Nothing on the current MLA path does this.
 
-HuggingFace rotates interleaved pairs; Mirage's kernels rotate half-split.
-Fix offline: permute the 64 rope rows of both weight matrices, even indices
-then odd. Scores are unchanged, the permutation is invariant across `Q·K^T`.
-cos/sin tables come from HuggingFace's own rotary module, so YaRN isn't
-reimplemented, duplicated across both halves with no sign flip. The kernel
-applies the sign.
+HuggingFace rotates interleaved pairs; Mirage's kernels rotate half-split. Fix offline: permute the 64 rope rows of both weight matrices, even indices then odd. Scores are unchanged, the permutation is invariant across `Q·K^T`. cos/sin tables come from HuggingFace's own rotary module, so YaRN isn't reimplemented, duplicated across both halves with no sign flip. The kernel applies the sign.
 
 ## Partial pages
 
-Only the last page per request is partial, tracked by
-`paged_kv_last_page_len`. Gather always produces a dense `[seq_len, 576]`
-buffer, no separate partial-page path. The decode kernel masks the short
-last chunk when `seq_len % 128 != 0`.
+Only the last page per request is partial, tracked by `paged_kv_last_page_len`. Gather always produces a dense `[seq_len, 576]` buffer, no separate partial-page path. The decode kernel masks the short last chunk when `seq_len % 128 != 0`.
 
 ## Weight absorption
 
-Two foldings, offline, per head. `W_UK`/`W_UV` are the first/last 128 rows
-of `kv_b_proj`.
+Two foldings, offline, per head. `W_UK`/`W_UV` are the first/last 128 rows of `kv_b_proj`.
 
-`W_Q_absorbed = W_UK^T @ W_Q_nope`, valid because K sits inside `Q·K^T`,
-before the softmax. `W_O_fused = W_O @ W_UV`, valid because V sits after the
-softmax.
+`W_Q_absorbed = W_UK^T @ W_Q_nope`, valid because K sits inside `Q·K^T`, before the softmax. `W_O_fused = W_O @ W_UV`, valid because V sits after the softmax.
 
-`kv_b_proj` is fully consumed by these two and isn't shipped. Neither fold
-references head count or hidden size. Lite's Q side folds into a single
-`q_proj`, since `q_lora_rank` is None.
+`kv_b_proj` is fully consumed by these two and isn't shipped. Neither fold references head count or hidden size. Lite's Q side folds into a single `q_proj`, since `q_lora_rank` is None.
 
 ## Task boundaries
 
-Per layer, in order: rope(q), rope(k_pe), gather, decode, merge. Ordered by
-event counter, not a DAG.
+Per layer, in order: rope(q), rope(k_pe), gather, decode, merge. Ordered by event counter, not a DAG.
 
 | task | grid | count (B=1, T=1, S=4096) |
 |---|---|---|
@@ -101,9 +79,7 @@ event counter, not a DAG.
 | `absorb_kv_into_q` | parameterize q_lora_rank to hidden_size |
 | `dflash_norm_rope_sm100.cuh` | NeoX rotation with YaRN-baked tables, fused with an RMSNorm MLA doesn't want. Rotation half is reusable |
 
-Softmax scale is a literal in the task registration:
-`(1/sqrt(192)) * mscale^2`, `mscale = 0.1 * mscale_all_dim * ln(40) + 1`. At
-0.707 that's 0.1147213868.
+Softmax scale is a literal in the task registration: `(1/sqrt(192)) * mscale^2`, `mscale = 0.1 * mscale_all_dim * ln(40) + 1`. At 0.707 that's 0.1147213868.
 
 ## SM90 and SM80
 
