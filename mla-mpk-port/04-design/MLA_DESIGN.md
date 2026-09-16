@@ -60,8 +60,8 @@ Per layer, in order: rope(q), rope(k_pe), gather, decode, merge. Ordered by even
 
 | task | grid | count (B=1, T=1, S=4096) |
 |---|---|---|
-| rope (q) | `(T, 1, 1)` | 1 |
-| rope (k_pe) | `(T, 1, 1)` | 1 |
+| rope (q) | `(B*T, 1, 1)` | 1 |
+| rope (k_pe) | `(B*T, 1, 1)` | 1 |
 | gather | `(B, 1, 1)` | 1 |
 | decode | `(groups * splits, B, 1)` | 32 |
 | merge | `(D_V/2, groups, B)` | 256 |
