@@ -4,7 +4,7 @@ Single GPU, B200 / SM100, decode path.
 
 Config: 16 heads, hidden 2048, kv_lora_rank 512, qk_rope_head_dim 64, qk_nope_head_dim 128, v_head_dim 128, q_lora_rank None, mscale_all_dim 0.707.
 
-Symbols: B requests, T tokens per step, S max sequence length, P page size (128), NP pages, L layers (27), H heads (16).
+Symbols: B requests (`max_num_batched_requests`), T batched tokens per step across the whole batch (`max_num_batched_tokens`), S max sequence length, P page size (128), NP pages, L layers (27), H heads (16). B and T are independent config knobs, T is not B times a per-request token count.
 
 ## Interface
 
@@ -60,8 +60,8 @@ Per layer, in order: rope(q), rope(k_pe), gather, decode, merge. Ordered by even
 
 | task | grid | count (B=1, T=1, S=4096) |
 |---|---|---|
-| rope (q) | `(B*T, 1, 1)` | 1 |
-| rope (k_pe) | `(B*T, 1, 1)` | 1 |
+| rope (q) | `(T, 1, 1)` | 1 |
+| rope (k_pe) | `(T, 1, 1)` | 1 |
 | gather | `(B, 1, 1)` | 1 |
 | decode | `(groups * splits, B, 1)` | 32 |
 | merge | `(D_V/2, groups, B)` | 256 |
