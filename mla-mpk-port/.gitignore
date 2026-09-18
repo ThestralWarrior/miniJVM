@@ -1,0 +1,4 @@
+# Bytecode from running the Python deliverables here (convert.py --self-test,
+# test_lite_builder.py). Regenerated on demand, never tracked.
+__pycache__/
+*.pyc
