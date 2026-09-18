@@ -1,0 +1,32 @@
+diff --git a/tests/runtime_python/blackwell/sm100_mla_mtp_decode/test_tp8_wrapper.cu b/tests/runtime_python/blackwell/sm100_mla_mtp_decode/test_tp8_wrapper.cu
+index cf28119..66c8faf 100644
+--- a/tests/runtime_python/blackwell/sm100_mla_mtp_decode/test_tp8_wrapper.cu
++++ b/tests/runtime_python/blackwell/sm100_mla_mtp_decode/test_tp8_wrapper.cu
+@@ -54,7 +54,8 @@ __global__ __launch_bounds__(RD_TB, 4) void shim_reduce(nv_bfloat16 const *Oa,
+                                                         int sk,
+                                                         int num_groups,
+                                                         int Q_LEN,
+-                                                        int qpg) {
++                                                        int qpg,
++                                                        int Q_LEN_real) {
+   mla_mtp_tp8_reduce(Oa,
+                      La,
+                      O,
+@@ -62,6 +63,7 @@ __global__ __launch_bounds__(RD_TB, 4) void shim_reduce(nv_bfloat16 const *Oa,
+                      num_groups,
+                      Q_LEN,
+                      qpg,
++                     Q_LEN_real,
+                      blockIdx.x,
+                      blockIdx.y,
+                      blockIdx.z);
+@@ -281,7 +283,8 @@ int main(int argc, char **argv) {
+     };
+     auto run_reduce = [&]() {
+       dim3 rg((D_V + RD_DV - 1) / RD_DV, num_groups, B);
+-      shim_reduce<<<rg, RD_TB>>>(dOa, dLa, dO, sk, num_groups, Q_LEN, qpg);
++      shim_reduce<<<rg, RD_TB>>>(
++          dOa, dLa, dO, sk, num_groups, Q_LEN, qpg, Q_LEN_real);
+     };
+     auto run = [&]() {
+       run_main();

@@ -1,13 +1,13 @@
 # Patches: DeepSeek-Coder-V2-Lite MLA on MPK
 
-Twelve patches against Mirage `mpk` at `5c28cc6`. Each file is a separate patch, numbered in dependency order. All twelve apply cleanly to a pristine checkout at that commit, verified by applying them to a fresh worktree and diffing the result against the working tree.
+Thirteen patches against Mirage `mpk` at `5c28cc6`. Each file is a separate patch, numbered in dependency order. All thirteen apply cleanly to a pristine checkout at that commit, verified by applying them to a fresh worktree and diffing the result against the working tree.
 
 ```
 cd <mirage>
 for p in 05-patches/*.patch; do git apply "$p"; done
 ```
 
-They cover six of the eight work items in `MLA_DESIGN.md`. The two they do not cover are named at the bottom, with why.
+Patch 13 is a fix to an existing test file that patch 04 breaks, found while checking whether the merge fix has a test. They cover six of the eight work items in `MLA_DESIGN.md`. The two they do not cover are named at the bottom, with why.
 
 ## What each patch does
 
@@ -25,6 +25,7 @@ They cover six of the eight work items in `MLA_DESIGN.md`. The two they do not c
 | 10 | `models/utils.py` | `clamp_grid_to_linear_tile` |
 | 11 | `deepseek_v3/builder.py` | bf16 linear grid clamp |
 | 12 | `demo/deepseek_v2_lite/convert.py` | **new** weight converter |
+| 13 | `sm100_mla_mtp_decode/test_tp8_wrapper.cu` | fix a test broken by patch 04's new parameter |
 
 ---
 
@@ -140,6 +141,12 @@ fp32 round-off. That is real evidence for both folds *and* the rope permutation,
 Why the permutation works: HF pairs element `2i` with `2i+1` under angle θᵢ; NeoX pairs `i` with `i+32` under the same θᵢ. Sending row `2i → i` and row `2i+1 → i+32` is exactly "even rows first, then odd rows". Applying it to both q's rope rows and k_pe's rope rows leaves `q_rope · k_pe` unchanged, since a dot product is invariant under the same permutation on both sides. The 512 latent dims are never touched, confirmed by the zero diff on the first check.
 
 ---
+
+## 6. Collateral: an existing test breaks (patch 13)
+
+Checking whether the merge fix has test coverage surfaced something: it does, `tests/runtime_python/blackwell/sm100_mla_mtp_decode/test_tp8_wrapper.cu` wraps `mla_mtp_tp8_main`/`mla_mtp_tp8_reduce` directly and diffs against a reference kernel in the same file. Patch 04 adds a parameter in the middle of `mla_mtp_tp8_reduce`'s argument list, which breaks this file's two call sites (the `shim_reduce` `__global__` wrapper and where it's launched). Patch 13 threads `Q_LEN_real` through both, the value is already in scope from the file's own sweep over `Q_LEN_real = 1..4`.
+
+Read closely, this test would not have caught the bug either before or after patch 04, and that is worth knowing going in rather than finding out later. It fixes `B=1` for its whole sweep, and the bug is in the `bi * Q_LEN` stride term, which is zero regardless of whether `Q_LEN` or `Q_LEN_real` is used when `bi=0`. It also only copies back `Os_r` (the real, unpadded size) bytes for comparison, so a padding row written past that point is outside what gets checked either way. Patch 13 keeps the file compiling and passing; it is not a regression test for this specific bug. A real one needs `B>1` and `dO` allocated at exactly `Os_r`, not the padded `Os` this file currently uses, so an out-of-bounds write would corrupt something the comparison or a sanitizer would actually see.
 
 ## Not covered
 
