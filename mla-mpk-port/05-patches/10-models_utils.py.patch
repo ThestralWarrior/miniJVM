@@ -1,0 +1,35 @@
+diff --git a/python/mirage/mpk/models/utils.py b/python/mirage/mpk/models/utils.py
+index add9356..fa193ac 100644
+--- a/python/mirage/mpk/models/utils.py
++++ b/python/mirage/mpk/models/utils.py
+@@ -14,6 +14,30 @@ def grid_for_rmsnorm_linear_layer(size):
+     elif size % 64 == 0:
+         return 64
+ 
++def clamp_grid_to_linear_tile(grid_x, output_size, tile=128):
++    """Cap a linear layer's grid so no task gets fewer than `tile` output rows.
++
++    The SM100 linear kernels (bf16 and FP8 alike) compute the output in
++    MMA_M=128 row tiles. The TBGraph splits the output's dim 1 across grid.x,
++    so grid.x > output_size // 128 hands each task a shard smaller than one
++    tile. grid_for_rmsnorm_linear_layer picks 96 or 64 purely from
++    divisibility and does not know about the tile, so for narrow outputs it
++    oversplits: 512 -> 64 tasks of 8 rows, 2048 -> 64 tasks of 32 rows.
++
++    Returns the largest divisor of output_size that is <= grid_x and
++    <= output_size // tile, so the shard stays an exact split. Falls back to
++    grid_x when the output is narrower than one tile, since there is nothing
++    to clamp to.
++    """
++    max_grid = output_size // tile
++    if max_grid < 1:
++        return grid_x
++    target = min(grid_x, max_grid)
++    while target > 1 and output_size % target != 0:
++        target -= 1
++    return target
++
++
+ def grid_for_splitk_linear_layer(output_size, reduction_size):
+     """Grid for the split-K linear task (SM100).
+ 

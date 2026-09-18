@@ -1,0 +1,106 @@
+diff --git a/include/mirage/persistent_kernel/tasks/blackwell/mla_rope_sm100.cuh b/include/mirage/persistent_kernel/tasks/blackwell/mla_rope_sm100.cuh
+new file mode 100644
+index 0000000..cafb25b
+--- /dev/null
++++ b/include/mirage/persistent_kernel/tasks/blackwell/mla_rope_sm100.cuh
+@@ -0,0 +1,100 @@
++/* Copyright 2025 CMU
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *     http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++#pragma once
++#include "tasks/common/common_header.cuh"
++
++namespace kernel {
++
++// ============================================================================
++// MLA rope-lane rotation (NeoX half-split), no RMSNorm.
++//
++// This is the rotation half of dflash_norm_rope_sm100 with the per-head
++// RMSNorm removed. MLA rotates only the rope lanes: q_rope (the last 64 of
++// each head's 576-wide row) and k_pe (its own 64-wide vector, shared by all
++// heads). The latent 512 dims and q_nope are never rotated, and neither side
++// wants a norm at this point: the latent is normalised separately by
++// kv_a_layernorm, and q_nope carries no norm at all.
++//
++// The rope lanes do not sit in their own dense [N, H, D] tensor, they are a
++// slice of a wider row, so the addressing is (row_stride, head_stride,
++// elem_offset) rather than dflash's packed layout:
++//
++//   q_rope : row_stride = H*576, head_stride = 576, elem_offset = 512
++//   k_pe   : row_stride = 128,   head_stride = 0,   elem_offset = 0, heads = 1
++//            (k_pe_out is padded 64 -> 128; only the first 64 hold real data)
++//
++// cos/sin are [max_seq_len, ROPE_DIM], indexed by the token's ABSOLUTE
++// position in its sequence, not by its index in the batch. Each request's
++// first new token sits at position (seq_len - num_new_tokens), which the task
++// registration passes in as pos_base.
++//
++// Safe to run in place (out_ptr == in_ptr): each thread reads both halves of
++// its pair before writing either.
++// ============================================================================
++template <typename T, int ROPE_DIM>
++__device__ __forceinline__ void mla_rope_sm100(void const *in_ptr,
++                                               void const *cos_ptr,
++                                               void const *sin_ptr,
++                                               void *out_ptr,
++                                               int num_tokens,
++                                               int num_heads,
++                                               int pos_base,
++                                               int row_stride,
++                                               int head_stride,
++                                               int elem_offset) {
++  if (threadIdx.x >= NUM_THREADS) {
++    return;
++  }
++  constexpr int HALF = ROPE_DIM / 2;
++  T const *in = static_cast<T const *>(in_ptr);
++  T const *cos = static_cast<T const *>(cos_ptr);
++  T const *sin = static_cast<T const *>(sin_ptr);
++  T *out = static_cast<T *>(out_ptr);
++
++  int const total = num_tokens * num_heads;
++  for (int p = threadIdx.x; p < total; p += NUM_THREADS) {
++    int const tok = p / num_heads;
++    int const head = p % num_heads;
++
++    size_t const base =
++        (size_t)tok * row_stride + (size_t)head * head_stride + elem_offset;
++    T const *xr = in + base;
++    T *orow = out + base;
++
++    // Absolute position of this token in its own sequence.
++    T const *cr = cos + (size_t)(pos_base + tok) * ROPE_DIM;
++    T const *sr = sin + (size_t)(pos_base + tok) * ROPE_DIM;
++
++    // NeoX half-split: element i pairs with i+HALF.
++    //   out[i]      = x[i]      * cos[i]      - x[i+HALF] * sin[i]
++    //   out[i+HALF] = x[i+HALF] * cos[i+HALF] + x[i]      * sin[i+HALF]
++    // Both halves of the pair are read before either is written, so in-place
++    // is safe.
++#pragma unroll
++    for (int i = 0; i < HALF; ++i) {
++      float const a = static_cast<float>(xr[i]);
++      float const b = static_cast<float>(xr[i + HALF]);
++      float const c_lo = static_cast<float>(cr[i]);
++      float const s_lo = static_cast<float>(sr[i]);
++      float const c_hi = static_cast<float>(cr[i + HALF]);
++      float const s_hi = static_cast<float>(sr[i + HALF]);
++
++      orow[i] = static_cast<T>(a * c_lo - b * s_lo);
++      orow[i + HALF] = static_cast<T>(b * c_hi + a * s_hi);
++    }
++  }
++}
++
++} // namespace kernel

@@ -1,0 +1,92 @@
+diff --git a/python/mirage/mpk/persistent_kernel.py b/python/mirage/mpk/persistent_kernel.py
+index eb18152..c60c772 100644
+--- a/python/mirage/mpk/persistent_kernel.py
++++ b/python/mirage/mpk/persistent_kernel.py
+@@ -1287,6 +1287,42 @@ class PersistentKernel:
+             raise ValueError(f"Unsupported target CC: {self.target_cc}")
+             
+     # MLA (Multi-head Latent Attention) Layers
++    def mla_rope_layer(
++        self,
++        input: DTensor,
++        cos: DTensor,
++        sin: DTensor,
++        output: DTensor,
++        rope_params: tuple,
++        grid_dim: tuple,
++        block_dim: tuple,
++    ):
++        """NeoX rotation of MLA's rope lanes. No RMSNorm.
++
++        MLA's rope lanes are a slice of a wider row, not their own dense
++        tensor, so the addressing is given explicitly:
++
++          rope_params = (rope_dim, num_heads, row_stride, head_stride,
++                         elem_offset)
++
++          q_rope : (64, H, H*576, 576, 512)  — last 64 of each head's row
++          k_pe   : (64, 1, 128,   0,   0)    — its own row, padded 64 -> 128
++
++        Safe to call with output is input (rotation is done in place).
++        Grid is per request, (max_num_batched_requests, 1, 1), because the
++        rotation angle depends on each token's absolute position in its own
++        sequence, which comes from that request's page table entry.
++        """
++        rope_dim, num_heads, row_stride, head_stride, elem_offset = rope_params
++        params = [rope_dim, num_heads, row_stride, head_stride, elem_offset]
++        tb_graph = TBGraph(CyTBGraph(grid_dim, block_dim, 1, 64))
++        tb_graph.new_input(input, (-1, -1, -1), -1, True)
++        tb_graph.new_input(cos, (-1, -1, -1), -1, True)
++        tb_graph.new_input(sin, (-1, -1, -1), -1, True)
++        tb_graph.new_input(output, (-1, -1, -1), -1, True)
++        self.kn_graph.customized([input, cos, sin, output], tb_graph)
++        self.kn_graph.register_task(tb_graph, "mla_rope_sm100", params)
++
+     def mla_kv_gather_layer(
+         self,
+         c_latent_new: DTensor,
+@@ -1530,12 +1566,15 @@ class PersistentKernel:
+         q_input, kv_input, output_partial, output_lse,
+         q_len, kv_len, num_heads,
+         task_name, has_v_split=False, q_len_real=None,
++        mscale_all_dim=None,
+     ):
+         """Internal helper for TP=2/4/8 decode dispatch.
+           q_len: padded Q_LEN passed to the kernel
+           q_len_real: TP=8 only — actual unpadded Q_LEN
+           num_heads: 64/32/16 per TP variant
+           has_v_split: TP=4 only — block_x doubled to encode v_half in low bit
++          mscale_all_dim: TP=8 only — YaRN mscale_all_dim from the model
++            config. None keeps DeepSeek-V3's 1.0. Coder-V2-Lite passes 0.707.
+         """
+         if num_heads == 64:
+             qpg = min(2, q_len)
+@@ -1555,6 +1594,11 @@ class PersistentKernel:
+         if num_heads == 16:  # TP=8
+             params = [num_groups, q_len, kv_len, num_splits,
+                       q_len_real if q_len_real is not None else q_len]
++            # mscale_all_dim travels as thousandths so it fits the int params
++            # vector. Omitted entirely when None, which the registration reads
++            # as DeepSeek-V3's 1.0.
++            if mscale_all_dim is not None:
++                params.append(int(round(mscale_all_dim * 1000)))
+         else:  # TP=2 and TP=4
+             params = [num_groups, q_len, kv_len, num_splits]
+ 
+@@ -1637,7 +1681,7 @@ class PersistentKernel:
+ 
+     def mla_mtp_decode_tp8_layer(
+         self, q_input, kv_input, output_partial, output_lse,
+-        q_len_real, kv_len,
++        q_len_real, kv_len, mscale_all_dim=None,
+     ):
+         # TP=8 pads Q_LEN to even
+         q_len = (q_len_real + 1) & ~1
+@@ -1645,6 +1689,7 @@ class PersistentKernel:
+             q_input, kv_input, output_partial, output_lse,
+             q_len, kv_len, num_heads=16,
+             task_name="mla_mtp_decode_tp8_sm100", q_len_real=q_len_real,
++            mscale_all_dim=mscale_all_dim,
+         )
+ 
+     def mla_mtp_decode_tp8_reduce_layer(

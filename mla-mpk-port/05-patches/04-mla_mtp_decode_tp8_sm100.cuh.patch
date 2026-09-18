@@ -1,0 +1,40 @@
+diff --git a/include/mirage/persistent_kernel/tasks/blackwell/mla_mtp_decode_tp8_sm100.cuh b/include/mirage/persistent_kernel/tasks/blackwell/mla_mtp_decode_tp8_sm100.cuh
+index 6e4c50a..d7c5edd 100644
+--- a/include/mirage/persistent_kernel/tasks/blackwell/mla_mtp_decode_tp8_sm100.cuh
++++ b/include/mirage/persistent_kernel/tasks/blackwell/mla_mtp_decode_tp8_sm100.cuh
+@@ -716,6 +716,7 @@ __device__ __noinline__ void
+                        int num_groups,
+                        int Q_LEN,
+                        int qpg,
++                       int Q_LEN_real, // unpadded runtime Q_LEN, see below
+                        int block_x,
+                        int block_y,
+                        int block_z) {
+@@ -741,7 +742,13 @@ __device__ __noinline__ void
+   int h = row % NUM_HEADS;
+   int actual_q = gi * qpg + q_in_group;
+ 
+-  if (actual_q >= Q_LEN || q_in_group >= qpg || d >= D_V) {
++  // Q_LEN is padded up to an even number; the decode kernel only computes rows
++  // below Q_LEN_real (see its `actual_q_tid < Q_LEN_real` mask) and leaves the
++  // padding row's partials undefined. Bound on the real count so the padding
++  // row is never merged or written. At Q_LEN_real=1 the padded count is 2, and
++  // bounding on Q_LEN here would write a second row into an output buffer that
++  // only has storage for one.
++  if (actual_q >= Q_LEN_real || q_in_group >= qpg || d >= D_V) {
+     return;
+   }
+ 
+@@ -767,7 +774,11 @@ __device__ __noinline__ void
+   }
+ 
+   float inv_sum = (sumVal > 0.0f) ? __frcp_rn(sumVal) : 0.0f;
+-  int o_base = (bi * Q_LEN + actual_q) * NUM_HEADS * D_V + h * D_V;
++  // O is the flat [T, NUM_HEADS*D_V] attention output, packed by real tokens
++  // per request, so the per-request stride is Q_LEN_real, not the padded
++  // Q_LEN. Padding rows are not stored, so using Q_LEN here would skip a row
++  // of real output for every request after the first.
++  int o_base = (bi * Q_LEN_real + actual_q) * NUM_HEADS * D_V + h * D_V;
+   O[o_base + d] = __float2bfloat16(acc * inv_sum);
+ }
+ 

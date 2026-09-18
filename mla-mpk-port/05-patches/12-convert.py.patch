@@ -1,0 +1,314 @@
+diff --git a/demo/deepseek_v2_lite/convert.py b/demo/deepseek_v2_lite/convert.py
+new file mode 100644
+index 0000000..74f6d59
+--- /dev/null
++++ b/demo/deepseek_v2_lite/convert.py
+@@ -0,0 +1,308 @@
++# Copyright 2025 CMU
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++#     http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++"""Offline checkpoint conversion for DeepSeek-Coder-V2-Lite on MPK.
++
++Three transforms, all applied once here so that nothing at inference time has
++to decompress the KV cache or reconcile rope conventions:
++
++1. Fold K's decompression into q_proj.
++       W_Q_absorbed[h] = W_UK[h].T @ W_Q_nope[h]
++   Valid because K sits inside q.k, before the softmax, so the two matrices on
++   that side can be reassociated. The query's nope half widens 128 -> 512 so it
++   dots directly against the cached latent.
++
++2. Fold V's decompression into o_proj.
++       W_O_fused[:, h] = W_O[:, h] @ W_UV[h]
++   Valid because V sits after the softmax and the product is associative across
++   it. o_proj's input widens H*128 -> H*512, and attention output stays latent.
++
++3. Permute the rope rows, even indices then odd.
++   HuggingFace rotates interleaved pairs (element 2i with 2i+1); Mirage's
++   kernels rotate half-split NeoX (element i with i+32). Reordering the 64
++   rope-producing rows of both q_proj and kv_a_proj to [0,2,..,62,1,3,..,63]
++   makes the NeoX kernel reproduce HF's rotation exactly. Scores are unchanged
++   either way because the rope lanes only ever meet inside q.k, which is
++   invariant to the same permutation on both sides.
++
++kv_b_proj is fully consumed by transforms 1 and 2 and is not written out.
++
++Run `python convert.py --self-test` to check the algebra numerically against a
++reference HF-style MLA forward, no checkpoint needed.
++"""
++
++import argparse
++import json
++import os
++
++import torch
++
++# DeepSeek-Coder-V2-Lite
++HIDDEN_SIZE = 2048
++NUM_HEADS = 16
++KV_LORA_RANK = 512
++QK_NOPE_HEAD_DIM = 128
++QK_ROPE_HEAD_DIM = 64
++V_HEAD_DIM = 128
++NUM_LAYERS = 27
++Q_LORA_RANK = None  # Lite has no query bottleneck: a single q_proj
++
++QK_HEAD_DIM = QK_NOPE_HEAD_DIM + QK_ROPE_HEAD_DIM  # 192
++D_K = KV_LORA_RANK + QK_ROPE_HEAD_DIM  # 576
++D_V = KV_LORA_RANK  # 512
++
++
++def rope_row_permutation(rope_dim=QK_ROPE_HEAD_DIM):
++    """Row order taking HF's interleaved pairs to NeoX's half-split pairs.
++
++    HF pairs element 2i with 2i+1 under angle theta_i. NeoX pairs element i
++    with i+rope_dim/2 under the same theta_i. Sending row 2i -> i and row
++    2i+1 -> i+rope_dim/2 is exactly "even rows first, then odd rows".
++    """
++    half = rope_dim // 2
++    perm = torch.empty(rope_dim, dtype=torch.long)
++    perm[:half] = torch.arange(0, rope_dim, 2)
++    perm[half:] = torch.arange(1, rope_dim, 2)
++    return perm
++
++
++def absorb_k_into_q(q_proj_w, kv_b_proj_w, num_heads=NUM_HEADS):
++    """q_proj [H*192, 2048] + kv_b_proj [H*256, 512] -> [H*576, 2048].
++
++    Per head, q_proj holds 128 nope rows then 64 rope rows; kv_b_proj holds
++    128 W_UK rows then 128 W_UV rows. The nope rows are replaced by
++    W_UK.T @ W_Q_nope (512 rows); the rope rows are carried through unchanged,
++    since k_pe is never decompressed and so has nothing to absorb.
++    """
++    out = q_proj_w.new_empty((num_heads * D_K, HIDDEN_SIZE))
++    for h in range(num_heads):
++        q0 = h * QK_HEAD_DIM
++        w_q_nope = q_proj_w[q0:q0 + QK_NOPE_HEAD_DIM]                  # [128, 2048]
++        w_q_rope = q_proj_w[q0 + QK_NOPE_HEAD_DIM:q0 + QK_HEAD_DIM]    # [64, 2048]
++
++        kb0 = h * (QK_NOPE_HEAD_DIM + V_HEAD_DIM)
++        w_uk = kv_b_proj_w[kb0:kb0 + QK_NOPE_HEAD_DIM]                 # [128, 512]
++
++        absorbed = w_uk.float().T @ w_q_nope.float()                   # [512, 2048]
++
++        o0 = h * D_K
++        out[o0:o0 + KV_LORA_RANK] = absorbed.to(out.dtype)
++        out[o0 + KV_LORA_RANK:o0 + D_K] = w_q_rope
++    return out
++
++
++def fuse_v_into_o(o_proj_w, kv_b_proj_w, num_heads=NUM_HEADS):
++    """o_proj [2048, H*128] + kv_b_proj [H*256, 512] -> [2048, H*512].
++
++    Per head, o_proj's column block is [2048, 128] and W_UV is [128, 512], so
++    the fused block is their product. The attention output then stays 512 wide
++    per head and is decompressed exactly once, here, at the output projection.
++    """
++    out = o_proj_w.new_empty((HIDDEN_SIZE, num_heads * D_V))
++    for h in range(num_heads):
++        w_o_h = o_proj_w[:, h * V_HEAD_DIM:(h + 1) * V_HEAD_DIM]       # [2048, 128]
++
++        kb0 = h * (QK_NOPE_HEAD_DIM + V_HEAD_DIM)
++        w_uv = kv_b_proj_w[kb0 + QK_NOPE_HEAD_DIM:kb0 + QK_NOPE_HEAD_DIM + V_HEAD_DIM]
++        # w_uv: [128, 512]
++
++        fused = w_o_h.float() @ w_uv.float()                           # [2048, 512]
++        out[:, h * D_V:(h + 1) * D_V] = fused.to(out.dtype)
++    return out
++
++
++def permute_q_rope_rows(q_absorbed_w, num_heads=NUM_HEADS):
++    """In the absorbed q weight, reorder each head's 64 rope rows."""
++    perm = rope_row_permutation()
++    out = q_absorbed_w.clone()
++    for h in range(num_heads):
++        r0 = h * D_K + KV_LORA_RANK
++        out[r0:r0 + QK_ROPE_HEAD_DIM] = q_absorbed_w[r0:r0 + QK_ROPE_HEAD_DIM][perm]
++    return out
++
++
++def permute_k_pe_rows(kv_a_proj_w):
++    """kv_a_proj [576, 2048]: reorder the trailing 64 k_pe rows, leave the
++    512 latent rows alone (they are never rotated)."""
++    perm = rope_row_permutation()
++    out = kv_a_proj_w.clone()
++    out[KV_LORA_RANK:] = kv_a_proj_w[KV_LORA_RANK:][perm]
++    return out
++
++
++def convert_layer(sd, prefix):
++    """Convert one attention layer's weights in place in a new dict."""
++    q_proj = sd[f"{prefix}.q_proj.weight"]
++    kv_a = sd[f"{prefix}.kv_a_proj_with_mqa.weight"]
++    kv_b = sd[f"{prefix}.kv_b_proj.weight"]
++    o_proj = sd[f"{prefix}.o_proj.weight"]
++
++    q_abs = absorb_k_into_q(q_proj, kv_b)
++    q_abs = permute_q_rope_rows(q_abs)
++    kv_a = permute_k_pe_rows(kv_a)
++    o_fused = fuse_v_into_o(o_proj, kv_b)
++
++    return {
++        f"{prefix}.q_proj_absorbed.weight": q_abs,        # [H*576, 2048]
++        f"{prefix}.kv_a_proj_with_mqa.weight": kv_a,      # [576, 2048]
++        f"{prefix}.o_proj_fused.weight": o_fused,         # [2048, H*512]
++        # kv_b_proj is consumed by the two folds above and deliberately absent.
++    }
++
++
++# ---------------------------------------------------------------------------
++# Self-test: absorbed + permuted path must equal a reference HF-style forward
++# ---------------------------------------------------------------------------
++
++def _hf_rope(x, freqs_cis):
++    """HF DeepSeek-V2 rotation: adjacent elements form one complex number."""
++    xc = torch.view_as_complex(x.float().reshape(*x.shape[:-1], -1, 2))
++    return torch.view_as_real(xc * freqs_cis).flatten(-2)
++
++
++def _neox_rope(x, cos, sin):
++    """Mirage kernel rotation: element i pairs with i + rope_dim/2."""
++    half = x.shape[-1] // 2
++    a, b = x[..., :half], x[..., half:]
++    return torch.cat(
++        [a * cos[..., :half] - b * sin[..., :half],
++         b * cos[..., half:] + a * sin[..., half:]], dim=-1)
++
++
++def self_test(seed=0, seq_len=7, atol=2e-4):
++    torch.manual_seed(seed)
++    H, S = NUM_HEADS, seq_len
++    dt = torch.float32
++
++    q_proj = torch.randn(H * QK_HEAD_DIM, HIDDEN_SIZE, dtype=dt) * 0.02
++    kv_a = torch.randn(D_K, HIDDEN_SIZE, dtype=dt) * 0.02
++    kv_b = torch.randn(H * (QK_NOPE_HEAD_DIM + V_HEAD_DIM), KV_LORA_RANK, dtype=dt) * 0.02
++    o_proj = torch.randn(HIDDEN_SIZE, H * V_HEAD_DIM, dtype=dt) * 0.02
++
++    x = torch.randn(S, HIDDEN_SIZE, dtype=dt)
++    ln_w = torch.ones(KV_LORA_RANK, dtype=dt)
++
++    theta = 1.0 / (10000.0 ** (torch.arange(0, QK_ROPE_HEAD_DIM, 2).float() / QK_ROPE_HEAD_DIM))
++    pos = torch.arange(S).float()
++    ang = torch.outer(pos, theta)                       # [S, 32]
++    freqs_cis = torch.polar(torch.ones_like(ang), ang)  # [S, 32] complex
++    cos = torch.cat([ang.cos(), ang.cos()], dim=-1)     # [S, 64]
++    sin = torch.cat([ang.sin(), ang.sin()], dim=-1)
++
++    def rmsnorm(t, w, eps=1e-6):
++        return t * torch.rsqrt(t.pow(2).mean(-1, keepdim=True) + eps) * w
++
++    # ---- reference: unabsorbed, HF interleaved rope --------------------
++    q = (x @ q_proj.T).view(S, H, QK_HEAD_DIM)
++    q_nope, q_rope = q[..., :QK_NOPE_HEAD_DIM], q[..., QK_NOPE_HEAD_DIM:]
++    q_rope = _hf_rope(q_rope, freqs_cis.unsqueeze(1))
++
++    kv = x @ kv_a.T
++    c_kv, k_pe = kv[:, :KV_LORA_RANK], kv[:, KV_LORA_RANK:]
++    c_kv = rmsnorm(c_kv, ln_w)
++    k_pe = _hf_rope(k_pe, freqs_cis)
++
++    kvb = (c_kv @ kv_b.T).view(S, H, QK_NOPE_HEAD_DIM + V_HEAD_DIM)
++    k_nope, v = kvb[..., :QK_NOPE_HEAD_DIM], kvb[..., QK_NOPE_HEAD_DIM:]
++
++    scores_ref = (torch.einsum("qhd,khd->hqk", q_nope, k_nope)
++                  + torch.einsum("qhd,kd->hqk", q_rope, k_pe))
++    p_ref = scores_ref.softmax(-1)
++    out_ref = torch.einsum("hqk,khd->qhd", p_ref, v).reshape(S, H * V_HEAD_DIM) @ o_proj.T
++
++    # ---- converted: absorbed, permuted rows, NeoX rope ------------------
++    q_abs = permute_q_rope_rows(absorb_k_into_q(q_proj, kv_b))
++    kv_a_p = permute_k_pe_rows(kv_a)
++    o_fused = fuse_v_into_o(o_proj, kv_b)
++
++    qa = (x @ q_abs.T).view(S, H, D_K)
++    q_lat, q_pe = qa[..., :KV_LORA_RANK], qa[..., KV_LORA_RANK:]
++    q_pe = _neox_rope(q_pe, cos.unsqueeze(1), sin.unsqueeze(1))
++
++    kv2 = x @ kv_a_p.T
++    c_kv2, k_pe2 = kv2[:, :KV_LORA_RANK], kv2[:, KV_LORA_RANK:]
++    c_kv2 = rmsnorm(c_kv2, ln_w)
++    k_pe2 = _neox_rope(k_pe2, cos, sin)
++
++    scores_new = (torch.einsum("qhd,kd->hqk", q_lat, c_kv2)
++                  + torch.einsum("qhd,kd->hqk", q_pe, k_pe2))
++    p_new = scores_new.softmax(-1)
++    attn_latent = torch.einsum("hqk,kd->qhd", p_new, c_kv2)   # [S, H, 512]
++    out_new = attn_latent.reshape(S, H * D_V) @ o_fused.T
++
++    checks = [
++        ("latent cache untouched by permutation", (c_kv - c_kv2).abs().max().item()),
++        ("scores", (scores_ref - scores_new).abs().max().item()),
++        ("attn probs", (p_ref - p_new).abs().max().item()),
++        ("layer output", (out_ref - out_new).abs().max().item()),
++    ]
++    print(f"  shapes: q_absorbed {tuple(q_abs.shape)}  "
++          f"o_fused {tuple(o_fused.shape)}  attn_latent {tuple(attn_latent.shape)}")
++    ok = True
++    for name, err in checks:
++        good = err < atol
++        ok &= good
++        print(f"  {'PASS' if good else 'FAIL'}  {name:38s} max abs diff {err:.3e}")
++    return ok
++
++
++def main():
++    ap = argparse.ArgumentParser()
++    ap.add_argument("--self-test", action="store_true",
++                    help="verify the algebra numerically, no checkpoint needed")
++    ap.add_argument("--src", help="HF checkpoint directory")
++    ap.add_argument("--dst", help="output directory")
++    args = ap.parse_args()
++
++    if args.self_test:
++        allok = True
++        for seed in (0, 1, 2):
++            print(f"seed {seed}:")
++            allok &= self_test(seed=seed)
++        print("\nALL PASS" if allok else "\nFAILURES")
++        raise SystemExit(0 if allok else 1)
++
++    if not args.src or not args.dst:
++        ap.error("--src and --dst are required unless --self-test is given")
++
++    from safetensors.torch import load_file, save_file
++
++    os.makedirs(args.dst, exist_ok=True)
++    index_path = os.path.join(args.src, "model.safetensors.index.json")
++    with open(index_path) as f:
++        shards = sorted(set(json.load(f)["weight_map"].values()))
++
++    merged = {}
++    for shard in shards:
++        merged.update(load_file(os.path.join(args.src, shard)))
++
++    out = {}
++    attn_keys = set()
++    for layer in range(NUM_LAYERS):
++        prefix = f"model.layers.{layer}.self_attn"
++        if f"{prefix}.q_proj.weight" not in merged:
++            continue
++        out.update(convert_layer(merged, prefix))
++        for suffix in ("q_proj", "kv_a_proj_with_mqa", "kv_b_proj", "o_proj"):
++            attn_keys.add(f"{prefix}.{suffix}.weight")
++
++    for k, v in merged.items():
++        if k not in attn_keys:
++            out[k] = v
++
++    save_file(out, os.path.join(args.dst, "model.safetensors"))
++    print(f"wrote {len(out)} tensors to {args.dst}")
++
++
++if __name__ == "__main__":
++    main()

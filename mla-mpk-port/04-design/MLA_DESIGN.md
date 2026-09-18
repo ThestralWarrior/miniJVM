@@ -58,10 +58,12 @@ Two foldings, offline, per head. `W_UK`/`W_UV` are the first/last 128 rows of `k
 
 Per layer, in order: rope(q), rope(k_pe), gather, decode, merge. Ordered by event counter, not a DAG.
 
+The rope tasks are per request, not per token, because the rotation angle depends on each token's absolute position in its own sequence and that comes from the request's page table entry (`pos_base = seq_len - num_new_tokens`). A block owning one token slot would have to search `qo_indptr` to find its request; a block owning one request reads `task_metadata.request_id` directly, the same way gather does.
+
 | task | grid | count (B=1, T=1, S=4096) |
 |---|---|---|
-| rope (q) | `(T, 1, 1)` | 1 |
-| rope (k_pe) | `(T, 1, 1)` | 1 |
+| rope (q) | `(B, 1, 1)` | 1 |
+| rope (k_pe) | `(B, 1, 1)` | 1 |
 | gather | `(B, 1, 1)` | 1 |
 | decode | `(groups * splits, B, 1)` | 32 |
 | merge | `(D_V/2, groups, B)` | 256 |
@@ -102,9 +104,11 @@ Only decode has no existing non-Blackwell version.
 |---|---|---|
 | RoPE task | new `.cuh`, `task_register.cc`, `persistent_kernel.py` | extract the rotation half of `dflash_norm_rope_sm100.cuh`, apply to `q_rope` after the Q projection and `k_pe` after `kv_a_proj` |
 | merge bounds | `mla_mtp_decode_tp8_sm100.cuh` | fix the batch-1 output bounds, the padded query count leaks into the real bounds check and stride |
-| softmax scale | `task_register.cc` | set to 0.1147213868 at this model's `register_mla_*` call sites |
+| softmax scale | `task_register.cc` | V3 and Lite share the same `register_mla_*` functions, so a literal edit would change V3. Route the six hardcoded sites through one helper and pass `mscale_all_dim` per task; Lite's value gives 0.1147213868 |
 | linear grid clamp | `builder.py`, `_fp8_linear` | add the 128-row clamp to the bf16 branch, it only exists on the FP8 branch today |
 | query path | new builder | emit Lite's single `q_proj`, not V3's three-step `q_a_proj -> q_a_layernorm -> q_b_proj` |
 | model builder | new file, parallel to `deepseek_v3/builder.py` | wire the task order above |
 | weight converter | new file, parallel to `demo/deepseek_v3/models/convert.py` | fold K into `q_proj`, fold V into `o_proj`, permute the rope rows even then odd, drop `kv_b_proj` |
 | verify | Task 1 reference harness | run the ported path against it, bf16 tolerance already documented there |
+
+Patches implementing six of these eight items, against Mirage `5c28cc6`, are in `../05-patches/`, one per file, with an explanation in that directory's README. The model builder and the on-device verification run are the two not covered.

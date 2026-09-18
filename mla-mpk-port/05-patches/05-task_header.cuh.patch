@@ -1,0 +1,12 @@
+diff --git a/include/mirage/persistent_kernel/tasks/blackwell/task_header.cuh b/include/mirage/persistent_kernel/tasks/blackwell/task_header.cuh
+index 8ff89aa..df8dbdd 100644
+--- a/include/mirage/persistent_kernel/tasks/blackwell/task_header.cuh
++++ b/include/mirage/persistent_kernel/tasks/blackwell/task_header.cuh
+@@ -45,6 +45,7 @@
+ #include "mla_mtp_decode_sm100.cuh"
+ #include "mla_mtp_decode_tp2_sm100.cuh"
+ #include "mla_mtp_decode_tp4_sm100.cuh"
++#include "mla_rope_sm100.cuh"
+ #include "mla_mtp_decode_tp8_sm100.cuh"
+ #include "mla_prefill_sm100.cuh"
+ #include "mla_prefill_tp8_sm100.cuh"

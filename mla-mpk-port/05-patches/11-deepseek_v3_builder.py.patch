@@ -1,0 +1,30 @@
+diff --git a/python/mirage/mpk/models/deepseek_v3/builder.py b/python/mirage/mpk/models/deepseek_v3/builder.py
+index be1c1f0..c0284a0 100644
+--- a/python/mirage/mpk/models/deepseek_v3/builder.py
++++ b/python/mirage/mpk/models/deepseek_v3/builder.py
+@@ -14,7 +14,8 @@ import os
+ import torch
+ from typing import Optional
+ 
+-from ..utils import grid_for_rmsnorm_linear_layer
++from ..utils import (grid_for_rmsnorm_linear_layer,
++                     clamp_grid_to_linear_tile)
+ from ..graph_builder import GraphBuilder, MirageModelConfig
+ from ...persistent_kernel import PersistentKernel
+ from ...model_registry import register_model_builder
+@@ -119,7 +120,14 @@ class DeepSeekV3Builder(GraphBuilder):
+                      grid_dim, block_dim, residual=None):
+         """Quantize BF16 input → FP8, then run FP8 GEMM."""
+         if weight_scale is None:
+-            # BF16 path (post-dequant weights)
++            # BF16 path (post-dequant weights).
++            # Same MMA_M=128 output tiling as the FP8 kernel below, so it needs
++            # the same clamp: without it grid_for_rmsnorm_linear_layer's 96/64
++            # split hands narrow outputs far less than one tile per task
++            # (kv_a_latent at 512 -> 8 rows, o_proj at 2048 -> 32 rows).
++            grid_dim = (clamp_grid_to_linear_tile(grid_dim[0], weight.dim(0)),
++                        grid_dim[1],
++                        grid_dim[2])
+             if residual is not None:
+                 self.mpk.linear_with_residual_layer(
+                     input=input_bf16, weight=weight, residual=residual,

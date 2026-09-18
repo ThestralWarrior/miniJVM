@@ -1,0 +1,15 @@
+diff --git a/src/kernel/graph.cc b/src/kernel/graph.cc
+index 42840df..be9404e 100644
+--- a/src/kernel/graph.cc
++++ b/src/kernel/graph.cc
+@@ -797,6 +797,10 @@ void Graph::register_task(char const *task_type, std::vector<int> params) {
+             customized->bgraph, params);
+     task_config[op] =
+         std::make_tuple(2, 1, TASK_MLA_MTP_DECODE_TP4_REDUCE_SM100, variant_id);
++  } else if (name == "mla_rope_sm100") {
++    int variant_id =
++        task_register->register_mla_rope_sm100_task(customized->bgraph, params);
++    task_config[op] = std::make_tuple(3, 1, TASK_MLA_ROPE_SM100, variant_id);
+   } else if (name == "mla_mtp_decode_tp8_sm100") {
+     int variant_id = task_register->register_mla_mtp_decode_tp8_sm100_task(
+         customized->bgraph, params);

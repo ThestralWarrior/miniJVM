@@ -1,0 +1,182 @@
+diff --git a/src/kernel/task_register.cc b/src/kernel/task_register.cc
+index af8a561..faba1c8 100644
+--- a/src/kernel/task_register.cc
++++ b/src/kernel/task_register.cc
+@@ -22,6 +22,29 @@ namespace runtime {
+ namespace kn = mirage::kernel;
+ namespace tb = mirage::threadblock;
+ 
++namespace {
++
++// MLA softmax scale = qk_head_dim^-0.5 * mscale^2, with YaRN's
++//   mscale = 0.1 * mscale_all_dim * log(rope_factor) + 1.0
++// qk_head_dim is qk_nope_head_dim + qk_rope_head_dim = 128 + 64 = 192 for
++// both DeepSeek-V3 and DeepSeek-Coder-V2-Lite. It is NOT 576: 576 is the
++// absorbed latent width, not the head dim the dot product is scaled by.
++// (See modeling_deepseek.py:689-695.)
++//
++// Only mscale_all_dim differs between the two models: 1.0 for V3, 0.707 for
++// Coder-V2-Lite, giving 0.1352337789 and 0.1147213868 respectively. It is
++// passed per task in thousandths (see MLA_MSCALE_ALL_DIM_MILLI_DEFAULT) so it
++// can travel through the integer params vector.
++constexpr int MLA_MSCALE_ALL_DIM_MILLI_DEFAULT = 1000; // DeepSeek-V3
++
++float mla_softmax_scale(int mscale_all_dim_milli, float qk_head_dim = 192.0f) {
++  float const mscale_all_dim = static_cast<float>(mscale_all_dim_milli) / 1000.f;
++  float const m = 0.1f * mscale_all_dim * logf(40.0f) + 1.0f;
++  return (1.0f / sqrtf(qk_head_dim)) * m * m;
++}
++
++} // namespace
++
+ TaskRegister *TaskRegister::singleton = nullptr;
+ 
+ TaskRegister::TaskRegister() {}
+@@ -3910,8 +3933,7 @@ int TaskRegister::register_mla_decode_sm100_task(
+   // (See modeling_deepseek.py:689-695. d_k=576 is the absorbed latent dim,
+   // not the original head dim used to scale the dot product.)
+   {
+-    float const _mscale = 0.1f * 1.0f * logf(40.0f) + 1.0f;
+-    float const _sm = (1.0f / sqrtf(192.0f)) * _mscale * _mscale;
++    float const _sm = mla_softmax_scale(MLA_MSCALE_ALL_DIM_MILLI_DEFAULT);
+     code.e("      $f,", _sm); // softmax scale (DeepSeek V3 YARN-adjusted)
+   }
+   code.e("      kv_len_,");            // kv_len from runtime
+@@ -4016,8 +4038,7 @@ int TaskRegister::register_mla_prefill_sm100_task(
+   // DeepSeek V3 MLA softmax_scale = q_head_dim^-0.5 * mscale^2 (≈ 0.13525)
+   // d_ckv+d_kpe (576) is the absorbed latent dim, NOT the dot-product scale.
+   // q_head_dim = 192 (qk_nope=128 + qk_rope=64); mscale from YARN.
+-  float const _mscale_pf = 0.1f * 1.0f * logf(40.0f) + 1.0f;
+-  float sm_scale = (1.0f / sqrtf(192.0f)) * _mscale_pf * _mscale_pf;
++  float sm_scale = mla_softmax_scale(MLA_MSCALE_ALL_DIM_MILLI_DEFAULT);
+   (void)d_ckv;
+   (void)d_kpe;
+   float sm_scale_log2 = sm_scale * 1.44269504089f;
+@@ -4168,8 +4189,7 @@ int TaskRegister::register_mla_mtp_decode_sm100_task(
+   // (NOT 1/sqrt(576) — d_k=576 is the absorbed latent dim, not the dot-product
+   // scaling dim. q_head_dim=192=128+64 per modeling_deepseek.py:689-695.)
+   {
+-    float const _mscale = 0.1f * 1.0f * logf(40.0f) + 1.0f;
+-    float const _sm = (1.0f / sqrtf(192.0f)) * _mscale * _mscale;
++    float const _sm = mla_softmax_scale(MLA_MSCALE_ALL_DIM_MILLI_DEFAULT);
+     code.e("    $f,", _sm); // ss
+   }
+   code.e("    kv_len_,");
+@@ -4924,8 +4944,7 @@ int TaskRegister::register_mla_mtp_decode_tp2_sm100_task(
+   code.e("      static_cast<nv_bfloat16*>(task_desc->output_ptrs[0]),");
+   code.e("      static_cast<float*>(task_desc->output_ptrs[1]),");
+   {
+-    float const _mscale = 0.1f * 1.0f * logf(40.0f) + 1.0f;
+-    float const _sm = (1.0f / sqrtf(192.0f)) * _mscale * _mscale;
++    float const _sm = mla_softmax_scale(MLA_MSCALE_ALL_DIM_MILLI_DEFAULT);
+     code.e("      $f,", _sm);
+   }
+   code.e("      kv_len_,");
+@@ -5011,8 +5030,7 @@ int TaskRegister::register_mla_mtp_decode_tp4_sm100_task(
+   code.e("      static_cast<nv_bfloat16*>(task_desc->output_ptrs[0]),");
+   code.e("      static_cast<float*>(task_desc->output_ptrs[1]),");
+   {
+-    float const _mscale = 0.1f * 1.0f * logf(40.0f) + 1.0f;
+-    float const _sm = (1.0f / sqrtf(192.0f)) * _mscale * _mscale;
++    float const _sm = mla_softmax_scale(MLA_MSCALE_ALL_DIM_MILLI_DEFAULT);
+     code.e("      $f,", _sm);
+   }
+   code.e("      kv_len_,");
+@@ -5063,14 +5081,76 @@ int TaskRegister::register_mla_mtp_decode_tp4_reduce_sm100_task(
+                                code.to_string());
+ }
+ 
+-int TaskRegister::register_mla_mtp_decode_tp8_sm100_task(
++int TaskRegister::register_mla_rope_sm100_task(
+     threadblock::Graph const &bgraph, std::vector<int> const &params) {
++  // params[0]: rope_dim (64)
++  // params[1]: num_heads (H for q_rope, 1 for k_pe)
++  // params[2]: row_stride   (elements between consecutive tokens)
++  // params[3]: head_stride  (elements between consecutive heads, 0 if heads=1)
++  // params[4]: elem_offset  (offset of the rope lanes inside the row)
+   assert(params.size() == 5);
++  int rope_dim = params[0];
++  int num_heads = params[1];
++  int row_stride = params[2];
++  int head_stride = params[3];
++  int elem_offset = params[4];
++  // The kernel needs ROPE_DIM at compile time for its pair loop.
++  assert(rope_dim == 64);
++
++  mirage::transpiler::CodeKeeper code;
++  code.inc_indent();
++  code.e("{");
++  code.e("  int bi_ = task_desc->task_metadata.request_id;");
++  code.e("  int qo_fp_ = runtime_config.qo_indptr_buffer[bi_];");
++  code.e("  int qo_lp_ = runtime_config.qo_indptr_buffer[bi_ + 1];");
++  code.e("  int q_len_ = qo_lp_ - qo_fp_;");
++  code.e("  int fp_ = runtime_config.paged_kv_indptr_buffer[bi_];");
++  code.e("  int lp_ = runtime_config.paged_kv_indptr_buffer[bi_ + 1];");
++  code.e("  int S_ = (lp_ - fp_ - 1) * MPK_PAGE_SIZE + "
++         "runtime_config.paged_kv_last_page_len_buffer[bi_];");
++  // Absolute position of this request's first new token. The gather task
++  // derives the same base when it appends the new rows to the cache, so the
++  // rotation applied here and the cache slot it lands in agree on position.
++  code.e("  int pos_base_ = S_ - q_len_;");
++  code.e("  if (pos_base_ < 0) pos_base_ = 0;");
++  // qo_indptr indexes the flat [T, row_stride] buffers, so this request's
++  // token window starts qo_fp_ rows in.
++  code.e("  auto *in_ptr_ = static_cast<const "
++         "nv_bfloat16*>(task_desc->input_ptrs[0]) + (size_t)qo_fp_ * $;",
++         row_stride);
++  code.e("  auto *out_ptr_ = static_cast<nv_bfloat16*>(task_desc->output_ptrs["
++         "0]) + (size_t)qo_fp_ * $;",
++         row_stride);
++  code.e("  if (q_len_ > 0) {");
++  code.e("    kernel::mla_rope_sm100<nv_bfloat16, $>(", rope_dim);
++  code.e("        in_ptr_,");
++  code.e("        task_desc->input_ptrs[1],"); // cos
++  code.e("        task_desc->input_ptrs[2],"); // sin
++  code.e("        out_ptr_,");
++  code.e("        q_len_,");
++  code.e("        $,", num_heads);
++  code.e("        pos_base_,");
++  code.e("        $,", row_stride);
++  code.e("        $,", head_stride);
++  code.e("        $);", elem_offset);
++  code.e("  }");
++  code.e("}");
++  return register_task_variant(TASK_MLA_ROPE_SM100, code.to_string());
++}
++
++int TaskRegister::register_mla_mtp_decode_tp8_sm100_task(
++    threadblock::Graph const &bgraph, std::vector<int> const &params) {
++  // params[5], mscale_all_dim in thousandths, is optional. Absent means
++  // DeepSeek-V3's 1.0; DeepSeek-Coder-V2-Lite passes 707.
++  assert(params.size() == 5 || params.size() == 6);
+   int num_groups = params[0];
+   int q_len_padded = params[1];
+   int kv_len = params[2];
+   int num_splits = params[3];
+   int q_len_real = params[4];
++  int mscale_all_dim_milli = (params.size() == 6)
++                                 ? params[5]
++                                 : MLA_MSCALE_ALL_DIM_MILLI_DEFAULT;
+   int kvt = (kv_len + 128 - 1) / 128;
+   int tps = (kvt + num_splits - 1) / num_splits;
+   int single_tile = (tps == 1) ? 1 : 0;
+@@ -5104,8 +5184,7 @@ int TaskRegister::register_mla_mtp_decode_tp8_sm100_task(
+   code.e("      static_cast<nv_bfloat16*>(task_desc->output_ptrs[0]),");
+   code.e("      static_cast<float*>(task_desc->output_ptrs[1]),");
+   {
+-    float const _mscale = 0.1f * 1.0f * logf(40.0f) + 1.0f;
+-    float const _sm = (1.0f / sqrtf(192.0f)) * _mscale * _mscale;
++    float const _sm = mla_softmax_scale(mscale_all_dim_milli);
+     code.e("      $f,", _sm);
+   }
+   code.e("      kv_len_,");
+@@ -5149,6 +5228,9 @@ int TaskRegister::register_mla_mtp_decode_tp8_reduce_sm100_task(
+   code.e("      $,", num_groups);
+   code.e("      q_len_padded_rt_,");
+   code.e("      $,", qpg);
++  // The reduce bounds its rows and strides its output on the REAL q_len, not
++  // the even-padded one. The padding row has no partials and no output slot.
++  code.e("      q_len_real_rt_,");
+   code.e("      task_desc->task_metadata.kv_idx,");
+   code.e("      task_desc->task_metadata.request_id,");
+   code.e("      bi_);");
