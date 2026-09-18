@@ -1,13 +1,13 @@
 # Patches: DeepSeek-Coder-V2-Lite MLA on MPK
 
-Thirteen patches against Mirage `mpk` at `5c28cc6`. Each file is a separate patch, numbered in dependency order. All thirteen apply cleanly to a pristine checkout at that commit, verified by applying them to a fresh worktree and diffing the result against the working tree.
+Seventeen patches against Mirage `mpk` at `5c28cc6`. Each file is a separate patch, numbered in dependency order. All seventeen apply cleanly to a pristine checkout at that commit, verified by applying them to a fresh worktree and diffing the result against the working tree.
 
 ```
 cd <mirage>
 for p in 05-patches/*.patch; do git apply "$p"; done
 ```
 
-Patch 13 is a fix to an existing test file that patch 04 breaks, found while checking whether the merge fix has a test. They cover six of the eight work items in `MLA_DESIGN.md`. The two they do not cover are named at the bottom, with why.
+Patch 13 is a fix to an existing test file that patch 04 breaks. Patches 14-17 add the MoE router kernel, the model builder and the demo. Together they cover seven of the eight work items in `MLA_DESIGN.md`; only on-device verification is left, and it needs hardware.
 
 ## What each patch does
 
@@ -26,6 +26,10 @@ Patch 13 is a fix to an existing test file that patch 04 breaks, found while che
 | 11 | `deepseek_v3/builder.py` | bf16 linear grid clamp |
 | 12 | `demo/deepseek_v2_lite/convert.py` | **new** weight converter |
 | 13 | `sm100_mla_mtp_decode/test_tp8_wrapper.cu` | fix a test broken by patch 04's new parameter |
+| 14 | `deepseek_v2_moe_router_sm100.cuh` | **new** MoE router kernel |
+| 15 | `models/deepseek_v2_lite/builder.py` | **new** model builder |
+| 16 | `models/deepseek_v2_lite/__init__.py` | **new** package init |
+| 17 | `demo/deepseek_v2_lite/demo.py` | **new** demo |
 
 ---
 
@@ -148,12 +152,48 @@ Checking whether the merge fix has test coverage surfaced something: it does, `t
 
 Read closely, this test would not have caught the bug either before or after patch 04, and that is worth knowing going in rather than finding out later. It fixes `B=1` for its whole sweep, and the bug is in the `bi * Q_LEN` stride term, which is zero regardless of whether `Q_LEN` or `Q_LEN_real` is used when `bi=0`. It also only copies back `Os_r` (the real, unpadded size) bytes for comparison, so a padding row written past that point is outside what gets checked either way. Patch 13 keeps the file compiling and passing; it is not a regression test for this specific bug. A real one needs `B>1` and `dO` allocated at exactly `Os_r`, not the padded `Os` this file currently uses, so an out-of-bounds write would corrupt something the comparison or a sanitizer would actually see.
 
+## 7. The MoE router kernel (patch 14, plus 01/02/05/06/07/08/09 extended)
+
+Lite's router is plain softmax over 64 experts, greedy top-6, no bias, no expert groups, `norm_topk_prob=false`, `routed_scaling_factor=1.0`, and its 2 shared experts are added unweighted. The existing `topk_softmax_sm100` has the right *semantics* but **cannot compile at 64 experts**: `THREADS_PER_ROW = 64/8 = 8`, and it asserts that value is 32 or 16. It works only for Qwen3 (128/8=16) and V3 (256/8=32). It also hardcodes `renormalize=true`, caps at 16 rows, and cannot emit weight-1.0 shared slots.
+
+So patch 14 is a new kernel modelled on `inkling_moe_router_sm100.cuh`, whose `N_SHARED=2` and `TOPK=6` are already identical to Lite's. Scalar, one thread per row, no capacity cap. Shared experts are folded in as experts 64 and 65 at weight 1.0, which is exact rather than an approximation: both routed and shared contributions are scaled after `down_proj` and summed, so a weight-1.0 slot in the standard `moe_w13 / silu_mul / moe_w2 / mul_sum_add` pipeline reproduces HF's unweighted add. It needs shared and routed experts to share `moe_intermediate_size`, which holds here (1408 for both) and is asserted at build time.
+
+`norm_topk_prob` and `routed_scaling_factor` are runtime arguments rather than baked in, because neither is checkable from a tensor shape and the config they came from is a transcription.
+
+Registration differs from the GLM template in one structural way: GLM takes 2 inputs and derives `num_routed` from its bias tensor's length, but DeepSeek-V2 has no `e_score_correction_bias`, so this takes 1 input and derives `num_routed` from the routing-indices shape. `graph.cc` tuple is `(1, 3, ...)`.
+
+## 8. Builder and demo (patches 15, 16, 17)
+
+~600 lines modelled on `glm4_moe/builder.py` (454 lines, and already `world_size == 1, BF16 weights`), not on V3's 2254 — most of V3 is FP8 requantization and MTP, neither of which Lite has.
+
+Three things the builder does differently from V3, each because copying V3 would have been silently wrong:
+
+- **Its own YaRN rope tables.** V3's `_precompute_rope_embeddings` is plain RoPE at `theta=10000` with no YaRN, and bakes the sign in as `sin = cat([-sin, +sin])`. The `mla_rope_sm100` kernel applies the sign itself, so reusing those would double-apply it on the low half. Worth noting: Lite has `mscale == mscale_all_dim == 0.707`, and DeepSeek's YaRN rotary scales cos/sin by `mscale/mscale_all_dim`, which is therefore exactly 1.0 — the tables carry no scaling, and the attention-side mscale lives in the softmax scale constant instead. Baking it in both places would apply it twice.
+- **`num_local_q_heads = 16`, not `128 // world_size`.** The tp8 MLA kernel is picked for its compile-time `NUM_HEADS=16` matching Lite's *total* head count; it is not a tensor-parallel decomposition. `world_size` stays 1 for sharding and collectives.
+- **tp8 group math for the split-K partial buffers.** V3's `world_size == 1` branch sizes them with `_hpb = 128 // mbt`, the NUM_HEADS=128 math, which is wrong for the tp8 kernel's `qpg=2`.
+
+MoE expert weights are stacked **in the builder**, not offline in `convert.py`. That deviates from the plan, which called for adding MoE packing to the converter. Both existing MoE builders (`glm4_moe`, `inkling`) stack in the builder, it keeps the converted checkpoint's MoE half in standard HF layout, and it is less new machinery. `convert.py` is unchanged.
+
+Because conversion is offline, the demo needs two checkpoints: `--model-path` (original HF, for the tokenizer, config and torch reference) and `--converted-path` (convert.py output, what MPK consumes). The V3 demo converts in-process and so needs only one.
+
+**Config provenance.** There is no `config.json` on this machine and huggingface.co is blocked, so the constants were transcribed from the Task 1 harness. The dims feeding the softmax scale are pinned by that harness reproducing `0.1147213867929261`. Everything else is asserted against real tensor shapes by `_validate_against_state_dict` at build time. Two scalars cannot be checked that way, `norm_topk_prob` and `routed_scaling_factor`, and are read from the real config whenever `build_from_model` is used.
+
 ## Not covered
 
-**The model builder.** `deepseek_v3/builder.py` is 2246 lines. Coder-V2-Lite is also an MoE model with its own expert count, shared-expert layout and dense first layer, and a builder is mostly that scaffolding rather than MLA. Writing it without the config and weights present would mean guessing at numbers I cannot check, and it would look finished while being unverifiable. The MLA attention portion is fully specified by `MLA_DESIGN.md`'s interface and task order plus the wrappers in patch 09; the rest is a mechanical port that should be done with the checkpoint in hand.
-
-**Verification against the Task 1 harness.** Needs a B200 and the weights. The converter self-test is the part of it that can run without either, and it does.
+**On-device verification.** Needs a B200 and the weights. Everything else in `MLA_DESIGN.md` now has code.
 
 ## Not compiled
 
-No CUDA toolchain or B200 here, so the C++ and CUDA changes are **not compiled**. What was checked: all twelve patches apply cleanly to a pristine `5c28cc6` and reproduce the working tree byte for byte; all four Python files pass `py_compile`; brace balance holds on the edited C++ (`task_register.cc` carries a paren delta of +2 from parens inside emitted code strings, which is present at HEAD too and unchanged by these patches); and the converter self-test passes from the freshly patched tree. Compilation and a numerics run on device are the next gate.
+No CUDA toolchain and no GPU on this machine (`nvcc` absent, no NVIDIA driver), so the C++ and CUDA changes are **not compiled** and nothing ran on device. The full graph build also cannot run, since it needs the stage-A `pip install -e .` which needs CUDA.
+
+What was actually checked:
+
+- All 17 patches apply cleanly to a pristine `5c28cc6` and reproduce the working tree byte for byte.
+- Every Python file passes `py_compile`.
+- Brace balance holds on all edited C++, and the paren delta matches HEAD exactly (`task_register.cc` carries +2 from parens inside emitted code strings, present at HEAD too).
+- The converter self-test passes from the freshly patched tree, three seeds, matching an unabsorbed HF-style reference to fp32 round-off.
+- `test_lite_builder.py` in this directory runs the **builder end to end** against a synthetic converted checkpoint, with the mirage package stubbed and a recording fake `PersistentKernel`. 32 checks, all passing: the emitted task sequence and its counts, both `rope_params` tuples, the per-request rope grid, the MoE group-GEMM grids against the hardcoded expert stride, the stacked expert shapes, the router output ABI, the split-K partial sizing at three batch sizes, the YaRN tables (pure extrapolation at the top frequency, pure interpolation at the bottom, no sign flip), and that `_validate_against_state_dict` actually rejects five distinct wrong-constant and unconverted-checkpoint cases.
+
+  Run it with `python3 test_lite_builder.py`. It patches `device="cuda"` to `"cpu"` and stubs `_pin`, since there is no GPU here; those are the only two deviations from the real code path.
+
+What that does **not** cover: CUDA syntax or semantics in the two new kernels, the real C++ task registration, and all numerics on device. Compiling is the next gate.

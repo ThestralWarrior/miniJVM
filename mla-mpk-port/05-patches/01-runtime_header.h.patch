@@ -1,11 +1,13 @@
 diff --git a/include/mirage/persistent_kernel/runtime_header.h b/include/mirage/persistent_kernel/runtime_header.h
-index fb26f74..f0776d2 100644
+index fb26f74..180c691 100644
 --- a/include/mirage/persistent_kernel/runtime_header.h
 +++ b/include/mirage/persistent_kernel/runtime_header.h
-@@ -182,6 +182,8 @@ enum TaskType {
+@@ -182,6 +182,10 @@ enum TaskType {
    // MLA prefill TP=8: unabsorbed, TMA K/V, seq_len<=4096.
    TASK_MLA_PREFILL_TP8_SM100 = 295,
    // DFlash non-causal block attention (correctness-first), SM100.
++  TASK_DEEPSEEK_V2_MOE_ROUTER_SM100 = 250,
++
 +  TASK_MLA_ROPE_SM100 = 279,
 +
    TASK_DFLASH_ATTENTION_SM100 = 296,

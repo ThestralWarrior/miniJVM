@@ -1,0 +1,195 @@
+diff --git a/include/mirage/persistent_kernel/tasks/blackwell/deepseek_v2_moe_router_sm100.cuh b/include/mirage/persistent_kernel/tasks/blackwell/deepseek_v2_moe_router_sm100.cuh
+new file mode 100644
+index 0000000..42794a9
+--- /dev/null
++++ b/include/mirage/persistent_kernel/tasks/blackwell/deepseek_v2_moe_router_sm100.cuh
+@@ -0,0 +1,189 @@
++/* Copyright 2026 CMU
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *     http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++#pragma once
++#include "tasks/common/common_header.cuh"
++
++// ============ DeepSeek-V2 / Coder-V2-Lite MoE Router =======================
++//
++// Reference math (transformers modeling_deepseek_v2.py, MoEGate):
++//   scores   = softmax(router_logits, dim=-1)        // over NUM_ROUTED only
++//   topk_idx = top-TOPK(scores)                      // greedy, no groups
++//   topk_w   = scores[topk_idx]
++//   if norm_topk_prob: topk_w /= topk_w.sum()
++//   topk_w  *= routed_scaling_factor
++//   shared experts are computed on ALL tokens and added UNWEIGHTED
++//
++// Coder-V2-Lite: NUM_ROUTED=64, TOPK=6, N_SHARED=2, norm_topk_prob=false,
++// routed_scaling_factor=1.0. Both `norm_topk_prob` and the scaling factor are
++// runtime arguments rather than baked in, because neither is checkable from a
++// tensor shape and the config they came from is a transcription.
++//
++// Why this kernel exists rather than reusing topk_softmax_sm100:
++//   - that kernel cannot compile at 64 experts. THREADS_PER_ROW =
++//     NUM_EXPERTS/VPT = 64/8 = 8, and it asserts THREADS_PER_ROW is WARP_SIZE
++//     or WARP_SIZE/2. It works only for >=128 experts.
++//   - it computes thread_row once with no row loop, capping capacity at 16.
++//   - it cannot emit weight-1.0 shared-expert slots.
++//
++// MPK mapping: the two shared experts are folded into the expert weight tensor
++// as experts NUM_ROUTED and NUM_ROUTED+1, always selected, weight 1.0. That is
++// exact, not an approximation: both routed and shared contributions are scaled
++// after down_proj and summed, so a shared expert at weight 1.0 in the standard
++// moe_w13 / silu_mul / moe_w2 / mul_sum_add pipeline reproduces HF's unweighted
++// add. Requires shared and routed experts to share moe_intermediate_size, which
++// holds for Coder-V2-Lite (1408 for both).
++//
++// Outputs (same ABI as topk_sigmoid_sm100 / glm_moe_router_sm100):
++//   weights_ptr : float [num_rows, TOPK + N_SHARED]
++//   indices_ptr : int   [NUM_TOTAL, num_rows], k_idx+1 if selected, else 0
++//   active_ptr  : int   [NUM_TOTAL + 1], compacted active ids; count at [end]
++//
++// Unlike the GLM/Inkling routers this takes NO bias input: DeepSeek-V2 has no
++// e_score_correction_bias. The gate emits only NUM_ROUTED logits, so
++// LOGITS_STRIDE is bounded below by NUM_ROUTED, not NUM_TOTAL.
++//
++// The logits buffer is zeroed after reading (split-k gate linear reuse).
++// Run as a single task: grid (1,1,1).
++
++namespace kernel {
++
++template <typename T,
++          int NUM_ROUTED,   // 64
++          int N_SHARED,     // 2
++          int TOPK,         // 6
++          int LOGITS_STRIDE // row stride of the logits buffer (>= NUM_ROUTED)
++          >
++__device__ __forceinline__ void deepseek_v2_moe_router_task_impl(
++    void *logits_ptr,  // T     [num_rows, LOGITS_STRIDE]
++    void *weights_ptr, // float [num_rows, TOPK + N_SHARED]
++    void *indices_ptr, // int   [NUM_TOTAL, num_rows]
++    void *active_ptr,  // int   [NUM_TOTAL + 1]
++    int num_rows,
++    float routed_scaling_factor,
++    bool renormalize) {
++  constexpr int NUM_TOTAL = NUM_ROUTED + N_SHARED;
++  constexpr int K_OUT = TOPK + N_SHARED;
++  static_assert(LOGITS_STRIDE >= NUM_ROUTED, "");
++  static_assert(TOPK >= 1 && TOPK <= NUM_ROUTED, "");
++  static_assert(N_SHARED >= 0, "");
++
++  T *logits = static_cast<T *>(logits_ptr);
++  float *weights = static_cast<float *>(weights_ptr);
++  int *indices = static_cast<int *>(indices_ptr);
++  int *active = static_cast<int *>(active_ptr);
++
++  // ---- Phase 0: clear routing structures ----
++  for (int e = threadIdx.x; e < NUM_TOTAL; e += blockDim.x) {
++    for (int r = 0; r < num_rows; ++r) {
++      indices[e * num_rows + r] = 0;
++    }
++    active[e] = -1;
++  }
++  if (threadIdx.x == 0) {
++    active[NUM_TOTAL] = 0;
++  }
++  __syncthreads();
++
++  // ---- Phase 1: one thread per row (decode rows are few) ----
++  for (int row = threadIdx.x; row < num_rows; row += blockDim.x) {
++    T *lrow = logits + (size_t)row * LOGITS_STRIDE;
++    float l[NUM_ROUTED];
++#pragma unroll 4
++    for (int e = 0; e < NUM_ROUTED; ++e) {
++      l[e] = float(lrow[e]);
++      lrow[e] = T(0); // reset for split-k gate linear
++    }
++
++    // softmax over the routed experts, fp32, max-subtracted
++    float m = -1e30f;
++#pragma unroll 4
++    for (int e = 0; e < NUM_ROUTED; ++e) {
++      m = fmaxf(m, l[e]);
++    }
++    float denom = 0.0f;
++#pragma unroll 4
++    for (int e = 0; e < NUM_ROUTED; ++e) {
++      l[e] = expf(l[e] - m);
++      denom += l[e];
++    }
++    float const inv_denom = 1.0f / denom;
++#pragma unroll 4
++    for (int e = 0; e < NUM_ROUTED; ++e) {
++      l[e] *= inv_denom;
++    }
++
++    // greedy top-TOPK on the probabilities. Strict `>` while scanning upward
++    // gives the lower-index tie-break that topk_softmax_sm100 also uses.
++    int sel[K_OUT];
++    float w[K_OUT];
++    float sel_sum = 0.0f;
++    for (int k = 0; k < TOPK; ++k) {
++      int best = -1;
++      float best_v = -1e30f;
++      for (int e = 0; e < NUM_ROUTED; ++e) {
++        if (l[e] > best_v) {
++          best_v = l[e];
++          best = e;
++        }
++      }
++      sel[k] = best;
++      w[k] = best_v;
++      sel_sum += best_v;
++      l[best] = -1e30f;
++    }
++
++    // norm_topk_prob, then the routed scaling factor
++    float const norm = renormalize ? (1.0f / sel_sum) : 1.0f;
++#pragma unroll
++    for (int k = 0; k < TOPK; ++k) {
++      w[k] *= norm * routed_scaling_factor;
++    }
++
++    // shared experts: folded in, always selected, added unweighted
++#pragma unroll
++    for (int s = 0; s < N_SHARED; ++s) {
++      sel[TOPK + s] = NUM_ROUTED + s;
++      w[TOPK + s] = 1.0f;
++    }
++
++#pragma unroll
++    for (int k = 0; k < K_OUT; ++k) {
++      weights[row * K_OUT + k] = w[k];
++      int const e = sel[k];
++      indices[(size_t)e * num_rows + row] = k + 1;
++      active[e] = e; // mark (benign write race: all writers store e)
++    }
++  }
++  __syncthreads();
++
++  // ---- Phase 2: compact active expert ids ----
++  // Snapshot marks into registers BEFORE any compaction write so a write to
++  // active[pos] cannot clobber a mark that has not been read yet.
++  constexpr int MAX_OWNED = (NUM_TOTAL + 127) / 128 + 1;
++  int owned[MAX_OWNED];
++  int n_owned = 0;
++  for (int e = threadIdx.x; e < NUM_TOTAL; e += blockDim.x) {
++    if (active[e] >= 0) {
++      owned[n_owned++] = e;
++    }
++  }
++  __syncthreads();
++  for (int i = 0; i < n_owned; ++i) {
++    int pos = atomicAdd(active + NUM_TOTAL, 1);
++    active[pos] = owned[i];
++  }
++}
++
++} // namespace kernel

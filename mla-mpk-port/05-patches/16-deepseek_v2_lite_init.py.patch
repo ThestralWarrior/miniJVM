@@ -1,0 +1,9 @@
+diff --git a/python/mirage/mpk/models/deepseek_v2_lite/__init__.py b/python/mirage/mpk/models/deepseek_v2_lite/__init__.py
+new file mode 100644
+index 0000000..c106e1e
+--- /dev/null
++++ b/python/mirage/mpk/models/deepseek_v2_lite/__init__.py
+@@ -0,0 +1,3 @@
++from .builder import DeepSeekV2LiteBuilder
++
++__all__ = ["DeepSeekV2LiteBuilder"]

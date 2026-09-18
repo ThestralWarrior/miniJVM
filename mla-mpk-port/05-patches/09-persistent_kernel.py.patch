@@ -1,11 +1,56 @@
 diff --git a/python/mirage/mpk/persistent_kernel.py b/python/mirage/mpk/persistent_kernel.py
-index eb18152..c60c772 100644
+index eb18152..29e39b9 100644
 --- a/python/mirage/mpk/persistent_kernel.py
 +++ b/python/mirage/mpk/persistent_kernel.py
-@@ -1287,6 +1287,42 @@ class PersistentKernel:
+@@ -1287,6 +1287,87 @@ class PersistentKernel:
              raise ValueError(f"Unsupported target CC: {self.target_cc}")
              
      # MLA (Multi-head Latent Attention) Layers
++    def deepseek_v2_moe_router_layer(
++        self,
++        logits: DTensor,
++        output: tuple,
++        grid_dim: tuple,
++        block_dim: tuple,
++        n_shared: int = 0,
++        routed_scaling_factor: float = 1.0,
++        renormalize: bool = False,
++    ):
++        """DeepSeek-V2 / Coder-V2-Lite MoE router: softmax + greedy top-k.
++
++        No bias and no expert groups, unlike the V3 (sigmoid) router. The
++        `n_shared` shared experts are folded in as experts R..R+S-1, always
++        selected at weight 1.0, so the standard moe_w13 / silu_mul / moe_w2 /
++        mul_sum_add pipeline runs unchanged.
++
++        `renormalize` is norm_topk_prob and `routed_scaling_factor` is the
++        config field of the same name; both are passed at runtime rather than
++        baked in, since neither is checkable from a tensor shape.
++
++        Run as a single task: grid_dim must be (1, 1, 1).
++        """
++        assert logits.num_dims == 2  # (num_rows, logits_stride >= num_routed)
++        moe_topk_weight, moe_routing_indices, moe_masks = output
++        assert moe_topk_weight.num_dims == 2  # (num_rows, topk + n_shared)
++        assert moe_routing_indices.num_dims == 2  # (num_total, num_rows)
++        assert moe_masks.num_dims == 1  # (num_total + 1,)
++        assert grid_dim == (1, 1, 1), "router runs as a single task"
++        # routed_scaling_factor travels as raw float bits through the int
++        # params vector, the same way the sigmoid router plumbs its own.
++        import struct
++
++        scaling_bits = struct.unpack("i", struct.pack("f", routed_scaling_factor))[0]
++        params = [n_shared, scaling_bits, 1 if renormalize else 0]
++        tb_graph = TBGraph(CyTBGraph(grid_dim, block_dim, 1, 64))
++        tb_graph.new_input(logits, (-1, -1, -1), -1, True)
++        tb_graph.new_input(moe_topk_weight, (-1, -1, -1), -1, True)
++        tb_graph.new_input(moe_routing_indices, (-1, -1, -1), -1, True)
++        tb_graph.new_input(moe_masks, (-1, -1, -1), -1, True)
++        self.kn_graph.customized(
++            [logits, moe_topk_weight, moe_routing_indices, moe_masks], tb_graph)
++        self.kn_graph.register_task(
++            tb_graph, "deepseek_v2_moe_router_sm100", params)
++
 +    def mla_rope_layer(
 +        self,
 +        input: DTensor,
@@ -45,7 +90,7 @@ index eb18152..c60c772 100644
      def mla_kv_gather_layer(
          self,
          c_latent_new: DTensor,
-@@ -1530,12 +1566,15 @@ class PersistentKernel:
+@@ -1530,12 +1611,15 @@ class PersistentKernel:
          q_input, kv_input, output_partial, output_lse,
          q_len, kv_len, num_heads,
          task_name, has_v_split=False, q_len_real=None,
@@ -61,7 +106,7 @@ index eb18152..c60c772 100644
          """
          if num_heads == 64:
              qpg = min(2, q_len)
-@@ -1555,6 +1594,11 @@ class PersistentKernel:
+@@ -1555,6 +1639,11 @@ class PersistentKernel:
          if num_heads == 16:  # TP=8
              params = [num_groups, q_len, kv_len, num_splits,
                        q_len_real if q_len_real is not None else q_len]
@@ -73,7 +118,7 @@ index eb18152..c60c772 100644
          else:  # TP=2 and TP=4
              params = [num_groups, q_len, kv_len, num_splits]
  
-@@ -1637,7 +1681,7 @@ class PersistentKernel:
+@@ -1637,7 +1726,7 @@ class PersistentKernel:
  
      def mla_mtp_decode_tp8_layer(
          self, q_input, kv_input, output_partial, output_lse,
@@ -82,7 +127,7 @@ index eb18152..c60c772 100644
      ):
          # TP=8 pads Q_LEN to even
          q_len = (q_len_real + 1) & ~1
-@@ -1645,6 +1689,7 @@ class PersistentKernel:
+@@ -1645,6 +1734,7 @@ class PersistentKernel:
              q_input, kv_input, output_partial, output_lse,
              q_len, kv_len, num_heads=16,
              task_name="mla_mtp_decode_tp8_sm100", q_len_real=q_len_real,

@@ -1,5 +1,5 @@
 diff --git a/src/kernel/task_register.cc b/src/kernel/task_register.cc
-index af8a561..faba1c8 100644
+index af8a561..9714350 100644
 --- a/src/kernel/task_register.cc
 +++ b/src/kernel/task_register.cc
 @@ -22,6 +22,29 @@ namespace runtime {
@@ -32,7 +32,79 @@ index af8a561..faba1c8 100644
  TaskRegister *TaskRegister::singleton = nullptr;
  
  TaskRegister::TaskRegister() {}
-@@ -3910,8 +3933,7 @@ int TaskRegister::register_mla_decode_sm100_task(
+@@ -314,6 +337,71 @@ int TaskRegister::register_glm_moe_router_sm100_task(
+   return register_task_variant(TASK_GLM_MOE_ROUTER_SM100, code.to_string());
+ }
+ 
++int TaskRegister::register_deepseek_v2_moe_router_sm100_task(
++    threadblock::Graph const &bgraph, std::vector<int> const &params) {
++  // params: [n_shared, routed_scaling_factor bits, renormalize]. 1 input
++  // (logits [rows, STRIDE] bf16, where STRIDE >= NUM_ROUTED and may be padded
++  // for the gate linear), 3 outputs (weights [rows, K+S] fp32, routing indices
++  // [R+S, rows] int32, active expert ids [R+S+1] int32).
++  //
++  // Unlike the GLM and Inkling routers this takes no bias input: DeepSeek-V2
++  // has no e_score_correction_bias. num_routed therefore comes from the
++  // routing-indices shape rather than a bias tensor length.
++  //
++  // Shared experts are folded in as experts R..R+S-1, always selected with
++  // weight 1.0. Run with grid (1,1,1).
++  assert(params.size() == 3);
++  int n_shared = params[0];
++  float routed_scaling_factor;
++  memcpy(&routed_scaling_factor, &params[1], sizeof(float));
++  bool renormalize = (params[2] != 0);
++  std::vector<tb::TBInputOp *> input_ops;
++  std::vector<tb::TBInputOp *> output_ops;
++  int num_inputs = 1;
++  int num_outputs = 3;
++  assert(bgraph.operators.size() == (size_t)num_inputs + num_outputs);
++  for (auto const &op : bgraph.operators) {
++    assert(op->op_type == mirage::type::TB_INPUT_OP);
++    if (input_ops.size() < (size_t)num_inputs) {
++      input_ops.push_back(static_cast<tb::TBInputOp *>(op));
++    } else {
++      output_ops.push_back(static_cast<tb::TBInputOp *>(op));
++    }
++  }
++  assert(input_ops[0]->dtensor.num_dims == 2);  // logits
++  assert(output_ops[0]->dtensor.num_dims == 2); // weights
++  assert(output_ops[1]->dtensor.num_dims == 2); // routing indices
++  assert(output_ops[2]->dtensor.num_dims == 1); // active expert ids
++  int num_rows = input_ops[0]->dtensor.dim[0];
++  int logits_stride = input_ops[0]->dtensor.dim[1];
++  int num_total = output_ops[1]->dtensor.dim[0];
++  int num_routed = num_total - n_shared;
++  int topk = output_ops[0]->dtensor.dim[1] - n_shared;
++  assert(n_shared >= 0 && topk >= 1);
++  assert(num_routed >= topk);
++  assert(logits_stride >= num_routed);
++  assert(output_ops[0]->dtensor.dim[0] == num_rows);
++  assert(output_ops[1]->dtensor.dim[1] == num_rows);
++  assert(output_ops[2]->dtensor.dim[0] == num_total + 1);
++  assert(bgraph.grid_dim.x == 1);
++  mirage::transpiler::CodeKeeper code;
++  code.inc_indent();
++  code.e("kernel::deepseek_v2_moe_router_task_impl<bfloat16, $, $, $, $>(",
++         num_routed,
++         n_shared,
++         topk,
++         logits_stride);
++  code.e("    task_desc->input_ptrs[0],");  // logits (zeroed after read)
++  code.e("    task_desc->output_ptrs[0],"); // weights
++  code.e("    task_desc->output_ptrs[1],"); // routing indices
++  code.e("    task_desc->output_ptrs[2],"); // active expert ids
++  code.e("    $,", num_rows);
++  code.e("    $f,", routed_scaling_factor);
++  code.e("    $);", renormalize ? "true" : "false");
++  return register_task_variant(TASK_DEEPSEEK_V2_MOE_ROUTER_SM100,
++                               code.to_string());
++}
++
+ int TaskRegister::register_inkling_sconv_sm100_task(
+     threadblock::Graph const &bgraph, std::vector<int> const &params) {
+   // params: []. 3 inputs (x [SEQ, hidden] bf16, weight [hidden, K] fp32,
+@@ -3910,8 +3998,7 @@ int TaskRegister::register_mla_decode_sm100_task(
    // (See modeling_deepseek.py:689-695. d_k=576 is the absorbed latent dim,
    // not the original head dim used to scale the dot product.)
    {
@@ -42,7 +114,7 @@ index af8a561..faba1c8 100644
      code.e("      $f,", _sm); // softmax scale (DeepSeek V3 YARN-adjusted)
    }
    code.e("      kv_len_,");            // kv_len from runtime
-@@ -4016,8 +4038,7 @@ int TaskRegister::register_mla_prefill_sm100_task(
+@@ -4016,8 +4103,7 @@ int TaskRegister::register_mla_prefill_sm100_task(
    // DeepSeek V3 MLA softmax_scale = q_head_dim^-0.5 * mscale^2 (≈ 0.13525)
    // d_ckv+d_kpe (576) is the absorbed latent dim, NOT the dot-product scale.
    // q_head_dim = 192 (qk_nope=128 + qk_rope=64); mscale from YARN.
@@ -52,7 +124,7 @@ index af8a561..faba1c8 100644
    (void)d_ckv;
    (void)d_kpe;
    float sm_scale_log2 = sm_scale * 1.44269504089f;
-@@ -4168,8 +4189,7 @@ int TaskRegister::register_mla_mtp_decode_sm100_task(
+@@ -4168,8 +4254,7 @@ int TaskRegister::register_mla_mtp_decode_sm100_task(
    // (NOT 1/sqrt(576) — d_k=576 is the absorbed latent dim, not the dot-product
    // scaling dim. q_head_dim=192=128+64 per modeling_deepseek.py:689-695.)
    {
@@ -62,7 +134,7 @@ index af8a561..faba1c8 100644
      code.e("    $f,", _sm); // ss
    }
    code.e("    kv_len_,");
-@@ -4924,8 +4944,7 @@ int TaskRegister::register_mla_mtp_decode_tp2_sm100_task(
+@@ -4924,8 +5009,7 @@ int TaskRegister::register_mla_mtp_decode_tp2_sm100_task(
    code.e("      static_cast<nv_bfloat16*>(task_desc->output_ptrs[0]),");
    code.e("      static_cast<float*>(task_desc->output_ptrs[1]),");
    {
@@ -72,7 +144,7 @@ index af8a561..faba1c8 100644
      code.e("      $f,", _sm);
    }
    code.e("      kv_len_,");
-@@ -5011,8 +5030,7 @@ int TaskRegister::register_mla_mtp_decode_tp4_sm100_task(
+@@ -5011,8 +5095,7 @@ int TaskRegister::register_mla_mtp_decode_tp4_sm100_task(
    code.e("      static_cast<nv_bfloat16*>(task_desc->output_ptrs[0]),");
    code.e("      static_cast<float*>(task_desc->output_ptrs[1]),");
    {
@@ -82,7 +154,7 @@ index af8a561..faba1c8 100644
      code.e("      $f,", _sm);
    }
    code.e("      kv_len_,");
-@@ -5063,14 +5081,76 @@ int TaskRegister::register_mla_mtp_decode_tp4_reduce_sm100_task(
+@@ -5063,14 +5146,76 @@ int TaskRegister::register_mla_mtp_decode_tp4_reduce_sm100_task(
                                 code.to_string());
  }
  
@@ -160,7 +232,7 @@ index af8a561..faba1c8 100644
    int kvt = (kv_len + 128 - 1) / 128;
    int tps = (kvt + num_splits - 1) / num_splits;
    int single_tile = (tps == 1) ? 1 : 0;
-@@ -5104,8 +5184,7 @@ int TaskRegister::register_mla_mtp_decode_tp8_sm100_task(
+@@ -5104,8 +5249,7 @@ int TaskRegister::register_mla_mtp_decode_tp8_sm100_task(
    code.e("      static_cast<nv_bfloat16*>(task_desc->output_ptrs[0]),");
    code.e("      static_cast<float*>(task_desc->output_ptrs[1]),");
    {
@@ -170,7 +242,7 @@ index af8a561..faba1c8 100644
      code.e("      $f,", _sm);
    }
    code.e("      kv_len_,");
-@@ -5149,6 +5228,9 @@ int TaskRegister::register_mla_mtp_decode_tp8_reduce_sm100_task(
+@@ -5149,6 +5293,9 @@ int TaskRegister::register_mla_mtp_decode_tp8_reduce_sm100_task(
    code.e("      $,", num_groups);
    code.e("      q_len_padded_rt_,");
    code.e("      $,", qpg);

@@ -1,0 +1,671 @@
+diff --git a/python/mirage/mpk/models/deepseek_v2_lite/builder.py b/python/mirage/mpk/models/deepseek_v2_lite/builder.py
+new file mode 100644
+index 0000000..47fb743
+--- /dev/null
++++ b/python/mirage/mpk/models/deepseek_v2_lite/builder.py
+@@ -0,0 +1,665 @@
++"""DeepSeek-Coder-V2-Lite-Instruct model builder for Mirage MPK.
++
++Architecture (deepseek-ai/DeepSeek-Coder-V2-Lite-Instruct):
++- 27 decoder layers, hidden 2048, vocab 102400.
++- Attention: MLA, 16 Q heads, q_lora_rank is None so the query side is a
++  single q_proj (no q_a_proj / q_a_layernorm bottleneck, unlike V3).
++  kv_lora_rank 512, qk_nope 128, qk_rope 64, v_head_dim 128. After weight
++  absorption the query is 576 wide per head and the attention output stays
++  512 wide per head.
++- MLP: layer 0 dense (intermediate 10944); layers 1-26 MoE: 64 routed experts
++  (intermediate 1408, top-6) + 2 shared experts (same size).
++  Router: plain softmax over the 64 routed logits, greedy top-6, NO bias, NO
++  expert groups, norm_topk_prob false, routed_scaling_factor 1.0. The two
++  shared experts are added unweighted -- folded here as experts 64 and 65,
++  always selected at weight 1.0, so the standard moe_w13 / silu_mul / moe_w2 /
++  mul_sum_add pipeline runs unchanged.
++- RoPE: YaRN, factor 40, beta_fast 32, beta_slow 1, original context 4096.
++
++v1 limitations: world_size == 1, BF16 weights, decode path only (no prefill
++dual-dispatch, no MTP). Consumes a checkpoint already converted by
++demo/deepseek_v2_lite/convert.py -- q_proj_absorbed and o_proj_fused, with the
++rope rows permuted to NeoX order and kv_b_proj dropped.
++
++Config provenance: there is no config.json on the machine this was written on
++and huggingface.co was unreachable, so the constants below were transcribed
++from the Task 1 reference harness. The dims that participate in the softmax
++scale (heads, qk_nope+qk_rope, mscale_all_dim, factor) are pinned by that
++harness reproducing scaling = 0.1147213867929261. The rest are checked against
++real tensor shapes by _validate_against_state_dict at build time, so a wrong
++transcription fails loudly instead of silently. Two scalars cannot be checked
++that way -- NORM_TOPK_PROB and ROUTED_SCALING_FACTOR -- and are overridden from
++the real config whenever build_from_model is used.
++"""
++
++import math
++from typing import Optional
++
++import torch
++
++from ..utils import (grid_for_rmsnorm_linear_layer,
++                     clamp_grid_to_linear_tile)
++from ..graph_builder import GraphBuilder, MirageModelConfig
++from ...persistent_kernel import PersistentKernel
++from ...model_registry import register_model_builder
++from ....core import bfloat16, float32, int32
++
++# ---- DeepSeek-Coder-V2-Lite architecture constants --------------------------
++HIDDEN_SIZE = 2048
++NUM_Q_HEADS = 16
++KV_LORA_RANK = 512                 # c_latent width
++QK_NOPE_HEAD_DIM = 128
++QK_ROPE_HEAD_DIM = 64
++V_HEAD_DIM = 128                   # per-head value dim BEFORE absorption
++QK_HEAD_DIM = QK_NOPE_HEAD_DIM + QK_ROPE_HEAD_DIM      # 192, scales the dots
++QK_HEAD_DIM_TOTAL = KV_LORA_RANK + QK_ROPE_HEAD_DIM    # 576, after absorption
++V_HEAD_DIM_TOTAL = KV_LORA_RANK                        # 512, after absorption
++NUM_LAYERS = 27
++FIRST_K_DENSE = 1                  # first_k_dense_replace
++DENSE_INTERMEDIATE = 10944
++MOE_INTERMEDIATE = 1408            # same for routed and shared experts
++NUM_ROUTED_EXPERTS = 64
++N_SHARED_EXPERTS = 2
++NUM_TOTAL_EXPERTS = NUM_ROUTED_EXPERTS + N_SHARED_EXPERTS   # 66
++TOPK = 6
++K_OUT = TOPK + N_SHARED_EXPERTS    # 8 weight slots per token
++ROUTED_SCALING_FACTOR = 1.0
++NORM_TOPK_PROB = False
++GATE_PADDED = 128                  # 64 -> 128 so the gate is one full MMA tile
++VOCAB_SIZE = 102400
++RMS_NORM_EPS = 1e-6
++
++# YaRN
++ROPE_THETA = 10000.0
++ROPE_FACTOR = 40.0
++ROPE_BETA_FAST = 32
++ROPE_BETA_SLOW = 1
++ROPE_ORIG_MAX_POS = 4096
++MSCALE = 0.707
++MSCALE_ALL_DIM = 0.707
++
++# The BF16 MoE group GEMMs read a hardcoded expert stride in
++# task_register.cc (10 for w13, 8 for w2) and loop
++# `off += EXPERT_STRIDE` from `expert_offset = bid.x`. A grid.x below the
++# stride silently drops every activated expert whose compacted index is
++# congruent to j mod stride for j >= grid.x, with no error. These must not
++# be lowered.
++MOE_W13_GRID_X = 10
++MOE_W2_GRID_X = 8
++
++
++def _yarn_inv_freq():
++    """DeepSeek YaRN inverse frequencies for the 64 rope lanes.
++
++    NOTE on scaling: DeepseekV2YarnRotaryEmbedding multiplies cos/sin by
++    `yarn_get_mscale(factor, mscale) / yarn_get_mscale(factor, mscale_all_dim)`.
++    For this model mscale == mscale_all_dim == 0.707, so that ratio is exactly
++    1.0 and the tables carry no scaling. The attention-side mscale lives in the
++    softmax scale constant instead (mla_softmax_scale, mscale_all_dim=0.707);
++    baking it here as well would apply it twice.
++    """
++    dim = QK_ROPE_HEAD_DIM
++    half = dim // 2
++
++    def correction_dim(num_rotations):
++        return (dim * math.log(ROPE_ORIG_MAX_POS /
++                               (num_rotations * 2 * math.pi))) / (
++            2 * math.log(ROPE_THETA))
++
++    low = math.floor(correction_dim(ROPE_BETA_FAST))
++    high = math.ceil(correction_dim(ROPE_BETA_SLOW))
++    low = max(low, 0)
++    high = min(high, dim - 1)
++
++    idx = torch.arange(0, dim, 2, dtype=torch.float32)
++    freq_extra = 1.0 / (ROPE_THETA ** (idx / dim))
++    freq_inter = 1.0 / (ROPE_FACTOR * (ROPE_THETA ** (idx / dim)))
++
++    lo, hi = float(low), float(high)
++    if lo == hi:
++        hi += 0.001
++    ramp = (torch.arange(half, dtype=torch.float32) - lo) / (hi - lo)
++    ramp = torch.clamp(ramp, 0.0, 1.0)
++    extrapolation_mask = 1.0 - ramp
++    return freq_inter * (1.0 - extrapolation_mask) + freq_extra * extrapolation_mask
++
++
++@register_model_builder("deepseek-v2-lite",
++                        "deepseek-ai/DeepSeek-Coder-V2-Lite-Instruct",
++                        "DeepseekV2")
++class DeepSeekV2LiteBuilder(GraphBuilder):
++    def __init__(self, mpk: PersistentKernel, weights: Optional[dict] = None):
++        super().__init__(mpk, weights)
++        self.max_num_pages = mpk.max_num_pages
++        self.page_size = mpk.page_size
++        self.world_size = mpk.world_size
++        self.rank = mpk.mpi_rank
++        self.max_num_batched_tokens = mpk.max_num_batched_tokens
++        self.input_tokens = mpk.meta_tensors["input_tokens"]
++        self.output_tokens = mpk.meta_tensors["output_tokens"]
++        self.tokenizer = None
++        self.eos_token_id = mpk.eos_token_id
++
++        self.hidden_size = HIDDEN_SIZE
++        self.num_layers = NUM_LAYERS
++        self.first_k_dense = FIRST_K_DENSE
++        self.vocab_size = VOCAB_SIZE
++        self.kv_lora_rank = KV_LORA_RANK
++        self.qk_head_dim = QK_HEAD_DIM_TOTAL
++        self.v_head_dim = V_HEAD_DIM_TOTAL
++        # NOT 16 // world_size. The tp8 MLA kernel is selected for its
++        # compile-time NUM_HEADS=16, which matches this model's TOTAL head
++        # count; it is not a tensor-parallel decomposition. MLA_AUDIT.md
++        # established that kernel carries no NVSHMEM, rank checks or
++        # cross-GPU code, so it runs unchanged at world_size == 1.
++        self.num_local_q_heads = NUM_Q_HEADS
++        assert self.world_size == 1, "v1 is single GPU only"
++
++        self.norm_topk_prob = NORM_TOPK_PROB
++        self.routed_scaling_factor = ROUTED_SCALING_FACTOR
++        self._bufs = {}
++        self._keep_alive = []
++
++    # ------------------------------------------------------------- helpers
++    def _pin(self, t: torch.Tensor) -> torch.Tensor:
++        return t.contiguous().cuda() if not t.is_cuda else t.contiguous()
++
++    def _attach(self, t: torch.Tensor, name: str):
++        # The persistent kernel stores raw GPU pointers, so every tensor it
++        # is handed has to outlive the builder call that attached it.
++        self._keep_alive.append(t)
++        return self.mpk.attach_input(torch_tensor=t, name=name)
++
++    def _buf(self, name: str, dims: tuple, dtype=bfloat16):
++        if name not in self._bufs:
++            self._bufs[name] = self.mpk.new_tensor(
++                dims=dims, dtype=dtype, name=name, io_category="cuda_tensor")
++        return self._bufs[name]
++
++    @staticmethod
++    def _get(state_dict: dict, name: str) -> torch.Tensor:
++        assert name in state_dict, f"missing weight: {name}"
++        return state_dict[name]
++
++    # ---------------------------------------------------------- validation
++    def _validate_against_state_dict(self, sd: dict):
++        """Assert every transcribed constant against a real tensor shape.
++
++        The config these constants came from could not be read directly, so
++        this is what turns a bad transcription into a loud failure at load
++        time instead of silent numerical garbage.
++        """
++        H = self.hidden_size
++
++        emb = self._get(sd, "model.embed_tokens.weight")
++        assert emb.shape == (VOCAB_SIZE, H), (
++            f"embed_tokens {tuple(emb.shape)} != {(VOCAB_SIZE, H)}; "
++            f"VOCAB_SIZE/HIDDEN_SIZE are wrong")
++
++        n_layers = 0
++        while f"model.layers.{n_layers}.self_attn.q_proj_absorbed.weight" in sd:
++            n_layers += 1
++        assert n_layers == NUM_LAYERS, (
++            f"found {n_layers} layers, NUM_LAYERS says {NUM_LAYERS}. If this "
++            f"is 0, the checkpoint was probably not run through "
++            f"demo/deepseek_v2_lite/convert.py")
++
++        a = "model.layers.0.self_attn."
++        q = self._get(sd, f"{a}q_proj_absorbed.weight")
++        assert q.shape == (NUM_Q_HEADS * QK_HEAD_DIM_TOTAL, H), (
++            f"q_proj_absorbed {tuple(q.shape)} != "
++            f"{(NUM_Q_HEADS * QK_HEAD_DIM_TOTAL, H)}; NUM_Q_HEADS, "
++            f"KV_LORA_RANK or QK_ROPE_HEAD_DIM are wrong")
++        kv_a = self._get(sd, f"{a}kv_a_proj_with_mqa.weight")
++        assert kv_a.shape == (QK_HEAD_DIM_TOTAL, H), (
++            f"kv_a_proj_with_mqa {tuple(kv_a.shape)} != "
++            f"{(QK_HEAD_DIM_TOTAL, H)}")
++        o = self._get(sd, f"{a}o_proj_fused.weight")
++        assert o.shape == (H, NUM_Q_HEADS * V_HEAD_DIM_TOTAL), (
++            f"o_proj_fused {tuple(o.shape)} != "
++            f"{(H, NUM_Q_HEADS * V_HEAD_DIM_TOTAL)}")
++        assert f"{a}kv_b_proj.weight" not in sd, (
++            "kv_b_proj is still present; it should have been consumed by the "
++            "two weight folds in convert.py")
++
++        # layer 0 dense, layer FIRST_K_DENSE onward MoE
++        d_gate = self._get(sd, "model.layers.0.mlp.gate_proj.weight")
++        assert d_gate.shape == (DENSE_INTERMEDIATE, H), (
++            f"dense gate_proj {tuple(d_gate.shape)} != "
++            f"{(DENSE_INTERMEDIATE, H)}; DENSE_INTERMEDIATE is wrong")
++        assert "model.layers.0.mlp.experts.0.gate_proj.weight" not in sd, (
++            f"layer 0 has experts, so FIRST_K_DENSE={FIRST_K_DENSE} is wrong")
++
++        m = f"model.layers.{FIRST_K_DENSE}.mlp."
++        e_gate = self._get(sd, f"{m}experts.0.gate_proj.weight")
++        assert e_gate.shape == (MOE_INTERMEDIATE, H), (
++            f"expert gate_proj {tuple(e_gate.shape)} != "
++            f"{(MOE_INTERMEDIATE, H)}; MOE_INTERMEDIATE is wrong")
++        n_exp = 0
++        while f"{m}experts.{n_exp}.gate_proj.weight" in sd:
++            n_exp += 1
++        assert n_exp == NUM_ROUTED_EXPERTS, (
++            f"found {n_exp} routed experts, NUM_ROUTED_EXPERTS says "
++            f"{NUM_ROUTED_EXPERTS}")
++        gate = self._get(sd, f"{m}gate.weight")
++        assert gate.shape == (NUM_ROUTED_EXPERTS, H), (
++            f"moe gate {tuple(gate.shape)} != {(NUM_ROUTED_EXPERTS, H)}")
++        # shared experts must match the routed intermediate size, otherwise
++        # they cannot be folded into the same stacked expert tensor
++        s_gate = self._get(sd, f"{m}shared_experts.gate_proj.weight")
++        assert s_gate.shape == (N_SHARED_EXPERTS * MOE_INTERMEDIATE, H), (
++            f"shared_experts gate_proj {tuple(s_gate.shape)} != "
++            f"{(N_SHARED_EXPERTS * MOE_INTERMEDIATE, H)}; N_SHARED_EXPERTS or "
++            f"MOE_INTERMEDIATE are wrong")
++
++    # ---------------------------------------------------------------- entry
++    def build_from_config(self, model_config: MirageModelConfig,
++                          layer_indices: list = None):
++        self.ckv_kpe_cache = model_config.k_cache
++        self.build_from_dict(model_config.state_dict,
++                             model_config.with_lm_head)
++
++    def build_from_model(self, model_name: str, model_path: str | None = None):
++        from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer
++
++        src = model_path if model_path is not None else model_name
++        config = AutoConfig.from_pretrained(src, trust_remote_code=True)
++        # These two cannot be checked against a tensor shape, so prefer the
++        # real config over the transcribed constants whenever it is available.
++        self.norm_topk_prob = bool(getattr(config, "norm_topk_prob",
++                                           NORM_TOPK_PROB))
++        self.routed_scaling_factor = float(
++            getattr(config, "routed_scaling_factor", ROUTED_SCALING_FACTOR))
++        self.first_k_dense = int(getattr(config, "first_k_dense_replace",
++                                         FIRST_K_DENSE))
++        self.num_layers = int(config.num_hidden_layers)
++        with torch.device("cuda"):
++            model = AutoModelForCausalLM.from_pretrained(
++                src, torch_dtype=torch.bfloat16, trust_remote_code=True)
++        self.tokenizer = AutoTokenizer.from_pretrained(src)
++        self.build_from_dict(dict(model.state_dict()), True)
++
++    # ------------------------------------------- intermediate tensors
++    def new_intermediate_tensors(self):
++        mpk = self.mpk
++        mbt = self.max_num_batched_tokens
++        mbr = mpk.max_num_batched_requests
++        self.mbt = mbt
++        H = self.hidden_size
++        Hq = self.num_local_q_heads
++
++        self.embed_out = self._buf("embed_out", (mbt, H))
++        self.rmsnorm_out = self._buf("rmsnorm_out", (mbt, H))
++
++        # --- MLA ---
++        self.q_nope_pe = self._buf("q_nope_pe", (mbt, Hq * QK_HEAD_DIM_TOTAL))
++        self.c_latent_out = self._buf("c_latent_out", (mbt, KV_LORA_RANK))
++        # padded from 64: the SM100 linear kernel emits 128-row tiles, and the
++        # gather task registration carries a matching stride of 128.
++        self.k_pe_out = self._buf("k_pe_out", (mbt, 128))
++        self.contiguous_kv = self._buf(
++            "contiguous_kv", (mbr * mpk.max_seq_length, QK_HEAD_DIM_TOTAL))
++
++        # Split-K partials. The tp8 kernel's group math, NOT the world_size==1
++        # branch V3 uses: that one assumes NUM_HEADS=128 and would size these
++        # wrong.
++        qpg = 2
++        q_len_padded = mbt + (mbt % 2)
++        num_groups = (q_len_padded + qpg - 1) // qpg
++        max_splits = (mpk.max_seq_length + 127) // 128
++        partial_blocks = mbr * num_groups * max_splits
++        self.mla_max_splits = max_splits
++        self.mla_partial_o = self._buf(
++            "mla_partial_o", (partial_blocks, V_HEAD_DIM_TOTAL * 128))
++        self.mla_partial_lse = self._buf(
++            "mla_partial_lse", (partial_blocks, 128), dtype=float32)
++        self.attn_out = self._buf("attn_out", (mbt, Hq * V_HEAD_DIM_TOTAL))
++
++        # --- MLP / MoE ---
++        self.mlp_out = self._buf("mlp_out", (mbt, H))
++        self.dense_mid = self._buf("dense_mid", (mbt, 2 * DENSE_INTERMEDIATE))
++        self.dense_silu = self._buf("dense_silu", (mbt, DENSE_INTERMEDIATE))
++        self.moe_logits = self._buf("moe_logits", (mbt, GATE_PADDED))
++        self.moe_topk_weights = self._buf(
++            "moe_topk_weights", (mbt, K_OUT), dtype=float32)
++        self.moe_routing_indices = self._buf(
++            "moe_routing_indices", (NUM_TOTAL_EXPERTS, mbt), dtype=int32)
++        self.moe_active = self._buf(
++            "moe_active", (NUM_TOTAL_EXPERTS + 1,), dtype=int32)
++        self.moe_mid = self._buf(
++            "moe_mid", (mbt, K_OUT, 2 * MOE_INTERMEDIATE))
++        self.moe_silu = self._buf(
++            "moe_silu", (mbt, K_OUT, MOE_INTERMEDIATE))
++        self.moe_down = self._buf("moe_down", (mbt, K_OUT, H))
++
++    def _precompute_rope_embeddings(self):
++        """YaRN cos/sin tables for the 64 rope lanes.
++
++        Deliberately NOT the V3 builder's tables: those are plain RoPE at
++        theta=10000 with no YaRN scaling, and they bake the sign in as
++        sin = cat([-sin, +sin]). The mla_rope_sm100 kernel applies the sign
++        itself, so reusing them would apply it twice on the low half and
++        rotate by +theta instead of -theta.
++        """
++        inv_freq = _yarn_inv_freq()
++        pos = torch.arange(self.mpk.max_seq_length, dtype=torch.float32)
++        angles = torch.outer(pos, inv_freq)          # [max_seq, 32]
++        # Both halves duplicated, no sign flip.
++        self._rope_cos_buf = torch.cat([angles.cos(), angles.cos()], dim=-1).to(
++            dtype=torch.bfloat16, device="cuda")
++        self._rope_sin_buf = torch.cat([angles.sin(), angles.sin()], dim=-1).to(
++            dtype=torch.bfloat16, device="cuda")
++        self.rope_cos = self._attach(self._rope_cos_buf, "rope_cos")
++        self.rope_sin = self._attach(self._rope_sin_buf, "rope_sin")
++
++    # --------------------------------------------------------- attention
++    def _build_attention(self, i: int, state_dict: dict):
++        mpk = self.mpk
++        H = self.hidden_size
++        Hq = self.num_local_q_heads
++        mbr = mpk.max_num_batched_requests
++        a = f"model.layers.{i}.self_attn."
++
++        # 1. absorbed q_proj. q_lora_rank is None, so this reads the layer
++        #    norm output directly -- there is no q_a_proj/q_a_layernorm pair.
++        w_q = self._attach(
++            self._pin(self._get(state_dict, f"{a}q_proj_absorbed.weight")),
++            f"layer_{i}_q_proj_absorbed")
++        q_out = Hq * QK_HEAD_DIM_TOTAL
++        mpk.linear_layer(
++            input=self.rmsnorm_out, weight=w_q, output=self.q_nope_pe,
++            grid_dim=(clamp_grid_to_linear_tile(
++                grid_for_rmsnorm_linear_layer(q_out), q_out), 1, 1),
++            block_dim=(128, 1, 1))
++
++        # 2. rotate the query's rope lanes: last 64 of each head's 576 row
++        mpk.mla_rope_layer(
++            input=self.q_nope_pe, cos=self.rope_cos, sin=self.rope_sin,
++            output=self.q_nope_pe,
++            rope_params=(QK_ROPE_HEAD_DIM, Hq, Hq * QK_HEAD_DIM_TOTAL,
++                         QK_HEAD_DIM_TOTAL, KV_LORA_RANK),
++            grid_dim=(mbr, 1, 1), block_dim=(128, 1, 1))
++
++        # 3/4. kv_a_proj, split into the latent and the shared rope key.
++        #      k_pe's weight is zero-padded 64 -> 128 to match the buffer.
++        kv_a = self._get(state_dict, f"{a}kv_a_proj_with_mqa.weight")
++        w_lat = self._attach(self._pin(kv_a[:KV_LORA_RANK]),
++                             f"layer_{i}_kv_a_latent")
++        rope_raw = kv_a[KV_LORA_RANK:]
++        rope_pad = torch.zeros(128, H, dtype=rope_raw.dtype,
++                               device=rope_raw.device)
++        rope_pad[:QK_ROPE_HEAD_DIM] = rope_raw
++        w_rope = self._attach(self._pin(rope_pad), f"layer_{i}_kv_a_rope")
++        mpk.linear_layer(
++            input=self.rmsnorm_out, weight=w_lat, output=self.c_latent_out,
++            grid_dim=(clamp_grid_to_linear_tile(
++                grid_for_rmsnorm_linear_layer(KV_LORA_RANK),
++                KV_LORA_RANK), 1, 1),
++            block_dim=(128, 1, 1))
++        mpk.linear_layer(
++            input=self.rmsnorm_out, weight=w_rope, output=self.k_pe_out,
++            grid_dim=(1, 1, 1), block_dim=(128, 1, 1))
++
++        # 5. kv_a_layernorm on the latent only
++        w_kv_ln = self._attach(
++            self._pin(self._get(state_dict, f"{a}kv_a_layernorm.weight")),
++            f"layer_{i}_kv_a_layernorm")
++        mpk.rmsnorm_layer(
++            input=self.c_latent_out, weight=w_kv_ln, output=self.c_latent_out,
++            grid_dim=(self.mbt, 1, 1), block_dim=(128, 1, 1))
++
++        # 6. rotate k_pe: its own 64-wide row, shared by every head
++        mpk.mla_rope_layer(
++            input=self.k_pe_out, cos=self.rope_cos, sin=self.rope_sin,
++            output=self.k_pe_out,
++            rope_params=(QK_ROPE_HEAD_DIM, 1, 128, 0, 0),
++            grid_dim=(mbr, 1, 1), block_dim=(128, 1, 1))
++
++        # 7. append this step's row to the paged cache and gather the history
++        mpk.mla_kv_gather_layer(
++            c_latent_new=self.c_latent_out, k_pe_new=self.k_pe_out,
++            paged_cache=self.ckv_kpe_cache[i],
++            contiguous_kv=self.contiguous_kv,
++            mla_params=(QK_HEAD_DIM_TOTAL, V_HEAD_DIM_TOTAL, self.page_size),
++            grid_dim=(mbr, 1, 1), block_dim=(128, 1, 1))
++
++        # 8/9. split-K decode then merge. tp8 is chosen for NUM_HEADS=16.
++        mpk.mla_mtp_decode_tp8_layer(
++            self.q_nope_pe, self.contiguous_kv,
++            self.mla_partial_o, self.mla_partial_lse,
++            self.mbt, self.mpk.max_seq_length,
++            mscale_all_dim=MSCALE_ALL_DIM)
++        mpk.mla_mtp_decode_tp8_reduce_layer(
++            self.mla_partial_o, self.mla_partial_lse,
++            self.attn_out, self.mbt, self.mpk.max_seq_length)
++
++        # 10. V-fused output projection, residual folded in
++        w_o = self._attach(
++            self._pin(self._get(state_dict, f"{a}o_proj_fused.weight")),
++            f"layer_{i}_o_proj_fused")
++        mpk.linear_with_residual_layer(
++            input=self.attn_out, weight=w_o, residual=self.x,
++            output=self.attn_proj_out,
++            grid_dim=(clamp_grid_to_linear_tile(
++                grid_for_rmsnorm_linear_layer(H), H), 1, 1),
++            block_dim=(128, 1, 1))
++
++    # --------------------------------------------------------------- MLP
++    def _build_dense_mlp(self, i: int, state_dict: dict):
++        mpk = self.mpk
++        H = self.hidden_size
++        I = DENSE_INTERMEDIATE
++        p = f"model.layers.{i}.mlp."
++        g = self._get(state_dict, f"{p}gate_proj.weight")
++        u = self._get(state_dict, f"{p}up_proj.weight")
++        w_gu = self._attach(self._pin(torch.cat([g, u], dim=0)),
++                            f"layer_{i}_gate_up")
++        w_dn = self._attach(
++            self._pin(self._get(state_dict, f"{p}down_proj.weight")),
++            f"layer_{i}_down")
++        mpk.linear_layer(
++            input=self.rmsnorm_out, weight=w_gu, output=self.dense_mid,
++            grid_dim=(clamp_grid_to_linear_tile(
++                grid_for_rmsnorm_linear_layer(2 * I), 2 * I), 1, 1),
++            block_dim=(128, 1, 1))
++        mpk.silu_mul_layer(
++            input=self.dense_mid, output=self.dense_silu,
++            grid_dim=(clamp_grid_to_linear_tile(
++                grid_for_rmsnorm_linear_layer(I) or I // 128, I), 1, 1),
++            block_dim=(128, 1, 1))
++        mpk.linear_with_residual_layer(
++            input=self.dense_silu, weight=w_dn, residual=self.x,
++            output=self.mlp_out,
++            grid_dim=(clamp_grid_to_linear_tile(
++                grid_for_rmsnorm_linear_layer(H), H), 1, 1),
++            block_dim=(128, 1, 1))
++
++    def _build_moe_mlp(self, i: int, state_dict: dict):
++        mpk = self.mpk
++        H = self.hidden_size
++        I = MOE_INTERMEDIATE
++        p = f"model.layers.{i}.mlp."
++
++        # gate: [64, H] zero-padded to [128, H] so the linear is one full
++        # MMA_M tile. The router reads stride 128, first 64 columns.
++        gate_t = self._get(state_dict, f"{p}gate.weight")
++        gate_pad = torch.zeros(GATE_PADDED, H, dtype=gate_t.dtype,
++                               device=gate_t.device)
++        gate_pad[:NUM_ROUTED_EXPERTS] = gate_t
++        w_gate = self._attach(self._pin(gate_pad), f"layer_{i}_moe_gate")
++        mpk.linear_layer(
++            input=self.rmsnorm_out, weight=w_gate, output=self.moe_logits,
++            grid_dim=(1, 1, 1), block_dim=(128, 1, 1))
++
++        # zero the accumulator before the pipeline
++        mpk.tensor_init_layer(
++            input=self.mlp_out, dummy_input=self.rmsnorm_out,
++            dummy_output=self.rmsnorm_out,
++            grid_dim=(self.mbt, 1, 1), block_dim=(128, 1, 1))
++
++        mpk.deepseek_v2_moe_router_layer(
++            logits=self.moe_logits,
++            output=(self.moe_topk_weights, self.moe_routing_indices,
++                    self.moe_active),
++            grid_dim=(1, 1, 1), block_dim=(128, 1, 1),
++            n_shared=N_SHARED_EXPERTS,
++            routed_scaling_factor=self.routed_scaling_factor,
++            renormalize=self.norm_topk_prob)
++
++        # Expert weights, the two shared experts folded in as 64 and 65.
++        # w13[e] = [gate_proj; up_proj] (silu_mul expects the gate block then
++        # the up block per row), w2[e] = down_proj.
++        def expert_w13(prefix, slice_idx=None):
++            g = self._get(state_dict, f"{prefix}gate_proj.weight")
++            u = self._get(state_dict, f"{prefix}up_proj.weight")
++            if slice_idx is not None:
++                g = g[slice_idx * I:(slice_idx + 1) * I]
++                u = u[slice_idx * I:(slice_idx + 1) * I]
++            assert g.shape == (I, H) and u.shape == (I, H), (g.shape, u.shape)
++            return torch.cat([g, u], dim=0)
++
++        def expert_w2(prefix, slice_idx=None):
++            d = self._get(state_dict, f"{prefix}down_proj.weight")
++            if slice_idx is not None:
++                d = d[:, slice_idx * I:(slice_idx + 1) * I]
++            assert d.shape == (H, I), d.shape
++            return d
++
++        w13_list = [expert_w13(f"{p}experts.{e}.")
++                    for e in range(NUM_ROUTED_EXPERTS)]
++        w2_list = [expert_w2(f"{p}experts.{e}.")
++                   for e in range(NUM_ROUTED_EXPERTS)]
++        # HF stores the n shared experts as one fused MLP of width n*I.
++        for s in range(N_SHARED_EXPERTS):
++            w13_list.append(expert_w13(f"{p}shared_experts.", s))
++            w2_list.append(expert_w2(f"{p}shared_experts.", s))
++
++        w13 = self._attach(self._pin(torch.stack(w13_list, dim=0)),
++                           f"layer_{i}_experts_w13")
++        w2 = self._attach(self._pin(torch.stack(w2_list, dim=0)),
++                          f"layer_{i}_experts_w2")
++        for e in range(NUM_ROUTED_EXPERTS):
++            for n in ("gate_proj", "up_proj", "down_proj"):
++                state_dict.pop(f"{p}experts.{e}.{n}.weight", None)
++
++        # grid.x must be >= the hardcoded expert stride, see MOE_*_GRID_X
++        mpk.moe_w13_linear_layer(
++            input=self.rmsnorm_out, weight=w13,
++            moe_routing_indices=self.moe_routing_indices,
++            moe_mask=self.moe_active, output=self.moe_mid,
++            grid_dim=(MOE_W13_GRID_X, 1, 1), block_dim=(128, 1, 1))
++        mpk.moe_silu_mul_layer(
++            input=self.moe_mid, output=self.moe_silu,
++            grid_dim=(self.mbt, K_OUT, 1), block_dim=(128, 1, 1))
++        mpk.moe_w2_linear_layer(
++            input=self.moe_silu, weight=w2,
++            moe_routing_indices=self.moe_routing_indices,
++            moe_mask=self.moe_active, output=self.moe_down,
++            grid_dim=(MOE_W2_GRID_X, 1, 1), block_dim=(128, 1, 1))
++        # final = x + sum_k w_k * down_k, over 6 routed + 2 shared slots
++        mpk.moe_mul_sum_add_layer(
++            input=self.moe_down, weight=self.moe_topk_weights,
++            residual=self.x, output=self.mlp_out,
++            grid_dim=(self.mbt, 1, 1), block_dim=(128, 1, 1))
++
++    # ------------------------------------------------------------- layers
++    def build_layers(self, state_dict: dict):
++        mpk = self.mpk
++        for i in range(self.num_layers):
++            pre = f"model.layers.{i}."
++            w_in_ln = self._attach(
++                self._pin(self._get(state_dict, f"{pre}input_layernorm.weight")),
++                f"layer_{i}_input_layernorm")
++            mpk.rmsnorm_layer(
++                input=self.x, weight=w_in_ln, output=self.rmsnorm_out,
++                grid_dim=(self.mbt, 1, 1), block_dim=(128, 1, 1))
++
++            # attention writes x + o_proj(attn) into a fresh per-layer buffer,
++            # so it cannot alias the next layer's residual input
++            self.attn_proj_out = self.mpk.new_tensor(
++                dims=(self.mbt, self.hidden_size), dtype=bfloat16,
++                name=f"layer_{i}_attn_proj", io_category="cuda_tensor")
++            self._build_attention(i, state_dict)
++            self.x = self.attn_proj_out
++
++            w_post_ln = self._attach(
++                self._pin(self._get(
++                    state_dict, f"{pre}post_attention_layernorm.weight")),
++                f"layer_{i}_post_attn_layernorm")
++            mpk.rmsnorm_layer(
++                input=self.x, weight=w_post_ln, output=self.rmsnorm_out,
++                grid_dim=(self.mbt, 1, 1), block_dim=(128, 1, 1))
++
++            self.mlp_out = self.mpk.new_tensor(
++                dims=(self.mbt, self.hidden_size), dtype=bfloat16,
++                name=f"layer_{i}_mlp_out", io_category="cuda_tensor")
++            if i < self.first_k_dense:
++                self._build_dense_mlp(i, state_dict)
++            else:
++                self._build_moe_mlp(i, state_dict)
++            self.x = self.mlp_out
++
++    # ---------------------------------------------------------- assembly
++    def build_from_dict(self, state_dict: dict, with_lm_head: bool,
++                        layer_indices: list = None):
++        mpk = self.mpk
++        self._validate_against_state_dict(state_dict)
++
++        w_in_tok = self._attach(self.input_tokens, "input_token")
++        w_embed = self._attach(
++            self._pin(self._get(state_dict, "model.embed_tokens.weight")),
++            "embed_tokens")
++        self.x = self._buf("embed_out", (self.max_num_batched_tokens,
++                                         self.hidden_size))
++        self.new_intermediate_tensors()
++        self._precompute_rope_embeddings()
++
++        mpk.embed_layer(
++            input=w_in_tok, weight=w_embed, output=self.x,
++            grid_dim=(1, 1, 1), block_dim=(128, 1, 1), input_source=1)
++
++        self.build_layers(state_dict)
++
++        w_final_ln = self._attach(
++            self._pin(self._get(state_dict, "model.norm.weight")),
++            "model_norm_weight")
++        mpk.rmsnorm_layer(
++            input=self.x, weight=w_final_ln, output=self.rmsnorm_out,
++            grid_dim=(self.mbt, 1, 1), block_dim=(128, 1, 1))
++
++        if not with_lm_head:
++            return
++
++        lm = self._get(state_dict, "lm_head.weight")
++        padded_vocab = ((lm.shape[0] + 255) // 256) * 256
++        if padded_vocab != lm.shape[0]:
++            pad = torch.zeros(padded_vocab, lm.shape[1],
++                              dtype=lm.dtype, device=lm.device)
++            pad[:lm.shape[0]] = lm
++            lm = pad
++        w_lm = self._attach(self._pin(lm), "lm_head")
++        lm_out = self._buf("lm_head_out", (self.mbt, padded_vocab))
++        mpk.linear_layer(
++            input=self.rmsnorm_out, weight=w_lm, output=lm_out,
++            grid_dim=(grid_for_rmsnorm_linear_layer(padded_vocab), 1, 1),
++            block_dim=(128, 1, 1))
++
++        w_out_tok = self._attach(self.output_tokens, "output_token")
++        argmax_val = self._buf("argmax_part_value",
++                               (self.mbt, mpk.num_workers))
++        argmax_idx = self._buf("argmax_part_index",
++                               (self.mbt, mpk.num_workers), dtype=int32)
++        mpk.argmax_partial_layer(
++            input=lm_out, output=(argmax_val, argmax_idx),
++            grid_dim=(mpk.num_workers, 1, 1), block_dim=(128, 1, 1))
++        mpk.argmax_reduce_layer(
++            input=(argmax_val, argmax_idx), output=w_out_tok,
++            grid_dim=(1, 1, 1), block_dim=(128, 1, 1))
++
++    def encode(self, text: str):
++        assert self.tokenizer is not None
++        return self.tokenizer.encode(text)
++
++    def decode(self, ids):
++        assert self.tokenizer is not None
++        return self.tokenizer.decode(ids)

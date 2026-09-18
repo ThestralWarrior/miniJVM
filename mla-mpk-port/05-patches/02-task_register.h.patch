@@ -1,11 +1,14 @@
 diff --git a/include/mirage/kernel/task_register.h b/include/mirage/kernel/task_register.h
-index 310165c..936ff6c 100644
+index 310165c..c78e635 100644
 --- a/include/mirage/kernel/task_register.h
 +++ b/include/mirage/kernel/task_register.h
-@@ -160,6 +160,9 @@ public:
+@@ -160,6 +160,12 @@ public:
        threadblock::Graph const &bgraph, std::vector<int> const &params);
    int register_mla_mtp_decode_tp8_sm100_task(threadblock::Graph const &bgraph,
                                               std::vector<int> const &params);
++  int register_deepseek_v2_moe_router_sm100_task(
++      threadblock::Graph const &bgraph, std::vector<int> const &params);
++
 +  int register_mla_rope_sm100_task(threadblock::Graph const &bgraph,
 +                                  std::vector<int> const &params);
 +
